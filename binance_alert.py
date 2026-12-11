@@ -45,6 +45,9 @@ DEFAULT_CONFIG = {
     "volume_spike_mult": 2.5,
     "max_workers": 8,
     "exclude_symbols": [],
+    "trade_mode": "futures",   # "futures" = 롱/숏 알림, "spot" = 매수/익절 알림
+    "max_leverage": 5,         # 알림에 표시할 레버리지 상한
+    "max_loss_pct": 10,        # 손절 시 원금 손실을 이 % 안으로 맞추는 레버리지 계산
 }
 
 API_BASES = [
@@ -316,6 +319,8 @@ def fmt_price(p):
 def build_message(symbol, base, side, r, cfg):
     p, a = r["price"], r["atr"]
     quote = cfg["quote_asset"]
+    if cfg.get("trade_mode", "futures") == "futures":
+        return build_futures_message(symbol, side, r, cfg)
     link = f"https://www.binance.com/ko/trade/{base}_{quote}?type=spot"
     if side == "buy":
         sl, tp = p - cfg["atr_stop_mult"] * a, p + cfg["atr_target_mult"] * a
@@ -328,6 +333,31 @@ def build_message(symbol, base, side, r, cfg):
         head = f"🔴 매도/익절 신호  {symbol}  (점수 {r['sell_score']})"
         reasons = r["sell"]
         plan = f"현재가  {fmt_price(p)}\n보유 중이면 익절·비중 축소 고려"
+    return (f"{head}\n⏱ {cfg['interval']}봉 마감 기준\n\n"
+            + "\n".join(f"• {x}" for x in reasons)
+            + f"\n\n{plan}\n\n{link}")
+
+
+def build_futures_message(symbol, side, r, cfg):
+    """선물용: 매수 신호 → 롱 진입, 매도 신호 → 숏 진입 (손절·목표가 포함)."""
+    p, a = r["price"], r["atr"]
+    sm, tm = cfg["atr_stop_mult"], cfg["atr_target_mult"]
+    if side == "buy":
+        head = f"🟢 롱(LONG) 진입 신호  {symbol}  (점수 {r['buy_score']})"
+        reasons = r["buy"]
+        sl, tp1, tp2 = p - sm * a, p + tm * a / 2, p + tm * a
+    else:
+        head = f"🔴 숏(SHORT) 진입 신호  {symbol}  (점수 {r['sell_score']})"
+        reasons = r["sell"]
+        sl, tp1, tp2 = p + sm * a, p - tm * a / 2, p - tm * a
+    risk = abs(sl / p - 1) * 100
+    lev = max(1, min(cfg.get("max_leverage", 5), int(cfg.get("max_loss_pct", 10) / risk))) if risk else 1
+    plan = (f"진입가   {fmt_price(p)}\n"
+            f"손절가   {fmt_price(sl)}  ({(sl / p - 1) * 100:+.2f}%)\n"
+            f"1차 목표 {fmt_price(tp1)}  ({(tp1 / p - 1) * 100:+.2f}%)  ← 절반 익절\n"
+            f"2차 목표 {fmt_price(tp2)}  ({(tp2 / p - 1) * 100:+.2f}%)\n"
+            f"권장 레버리지 최대 {lev}배 (손절 시 원금 손실 약 {risk * lev:.0f}%)")
+    link = f"https://www.binance.com/ko/futures/{symbol}"
     return (f"{head}\n⏱ {cfg['interval']}봉 마감 기준\n\n"
             + "\n".join(f"• {x}" for x in reasons)
             + f"\n\n{plan}\n\n{link}")
@@ -394,31 +424,35 @@ def _safe_scan(sym, cfg):
 
 
 # ───────────────────────── 백테스트 ─────────────────────────
-def backtest_series(kl, cfg, fee=0.001, max_hold=96):
-    """매수 신호 → 손절/목표가 중 먼저 닿는 쪽으로 청산. 같은 캔들에서 둘 다 닿으면 손절로 처리(보수적)."""
+def backtest_series(kl, cfg, fee=0.001, max_hold=96, side="buy"):
+    """신호 → 손절/목표가 중 먼저 닿는 쪽으로 청산. 같은 캔들에서 둘 다 닿으면 손절로 처리(보수적).
+    side="buy"는 롱, side="sell"은 숏."""
     ind = Indicators(kl)
     trades = []
     i = 210
     n = len(kl)
+    d = 1 if side == "buy" else -1
     while i < n - 1:
         r = evaluate(ind, i, cfg)
-        if r and r["buy_score"] >= cfg["min_score"]:
+        if r and r[f"{side}_score"] >= cfg["min_score"]:
             entry = ind.c[i]
-            sl = entry - cfg["atr_stop_mult"] * r["atr"]
-            tp = entry + cfg["atr_target_mult"] * r["atr"]
+            sl = entry - d * cfg["atr_stop_mult"] * r["atr"]
+            tp = entry + d * cfg["atr_target_mult"] * r["atr"]
             exit_p, j = None, i + 1
             while j < n and j <= i + max_hold:
-                if ind.l[j] <= sl:
+                hit_sl = ind.l[j] <= sl if d == 1 else ind.h[j] >= sl
+                hit_tp = ind.h[j] >= tp if d == 1 else ind.l[j] <= tp
+                if hit_sl:
                     exit_p = sl
                     break
-                if ind.h[j] >= tp:
+                if hit_tp:
                     exit_p = tp
                     break
                 j += 1
             if exit_p is None:
                 j = min(j, n - 1)
                 exit_p = ind.c[j]
-            trades.append(exit_p / entry - 1 - 2 * fee)
+            trades.append(d * (exit_p / entry - 1) - 2 * fee)
             i = j + 1  # 포지션 청산 후 다음 신호
         else:
             i += 1
@@ -429,10 +463,11 @@ def backtest(cfg, symbols):
     all_tr = []
     for sym in symbols:
         kl = get_closed_klines(sym.upper(), cfg["interval"], limit=1000)
-        tr = backtest_series(kl, cfg)
-        all_tr += tr
         days = len(kl) * INTERVAL_MS[cfg["interval"]] / 86_400_000
-        print(summary(sym.upper(), tr, days))
+        for side, label in (("buy", "롱"), ("sell", "숏")):
+            tr = backtest_series(kl, cfg, side=side)
+            all_tr += tr
+            print(summary(f"{sym.upper()} {label}", tr, days))
     if len(symbols) > 1:
         print(summary("전체", all_tr, None))
     print("\n※ 과거 성과는 미래 수익을 보장하지 않습니다. 수수료 0.1%×2 반영, 슬리피지 미반영.")
@@ -490,7 +525,8 @@ def run_action(cfg):
 
     syms, base_of = get_universe(cfg)
     if not state.get("started"):
-        tg_send(cfg, f"✅ 연결 완료!\n{len(syms)}개 종목을 {cfg['interval']}봉마다 감시합니다.")
+        mode = "롱·숏 진입" if cfg.get("trade_mode") == "futures" else "매수·익절"
+        tg_send(cfg, f"✅ 연결 완료!\n{len(syms)}개 종목을 {cfg['interval']}봉마다 감시하고\n{mode} 신호를 보내드려요.")
         state["started"] = True
 
     step = INTERVAL_MS[cfg["interval"]]
