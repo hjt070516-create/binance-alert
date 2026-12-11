@@ -35,19 +35,20 @@ DEFAULT_CONFIG = {
     "telegram_chat_id": "",
     "quote_asset": "USDT",
     "interval": "15m",
-    "min_quote_volume_24h": 5000000,
+    "min_quote_volume_24h": 300000,   # 거래가 거의 없는 죽은 종목만 제외
     "min_score": 3,
     "alert_buy": True,
     "alert_sell": True,
-    "cooldown_minutes": 240,
+    "cooldown_minutes": 120,
     "atr_stop_mult": 1.5,
-    "atr_target_mult": 3.0,
+    "atr_target_mult": 3.5,
     "volume_spike_mult": 2.5,
     "max_workers": 8,
     "exclude_symbols": [],
     "trade_mode": "futures",   # "futures" = 롱/숏 알림, "spot" = 매수/익절 알림
-    "max_leverage": 5,         # 알림에 표시할 레버리지 상한
-    "max_loss_pct": 10,        # 손절 시 원금 손실을 이 % 안으로 맞추는 레버리지 계산
+    "max_leverage": 10,        # 알림에 표시할 레버리지 상한
+    "max_loss_pct": 15,        # 손절 시 원금 손실을 이 % 안으로 맞추는 레버리지 계산
+    "include_futures_only": True,  # 선물에만 있는 종목(주식·금 등)도 포함
 }
 
 API_BASES = [
@@ -280,7 +281,19 @@ def evaluate(ind, i, cfg):
 
 
 # ───────────────────────── 데이터 ─────────────────────────
+FUTURES_ONLY = set()   # 현물에는 없고 선물(주식·금·지수 등 포함)에만 있는 종목
+FAPI_BASE = "https://fapi.binance.com"
+
+
+def fapi_get(path, params=None, timeout=15):
+    qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+    req = urllib.request.Request(FAPI_BASE + path + qs, headers={"User-Agent": "signal-alert/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
 def get_universe(cfg):
+    """바이낸스 현물 USDT 전 종목 + 선물에만 있는 종목(접속 가능할 때)."""
     info = binance_get("/api/v3/exchangeInfo", {"permissions": "SPOT"})
     base_of = {}
     for s in info["symbols"]:
@@ -294,13 +307,35 @@ def get_universe(cfg):
             base_of[s["symbol"]] = b
     tick = binance_get("/api/v3/ticker/24hr", {"type": "MINI"})
     vol = {t["symbol"]: float(t["quoteVolume"]) for t in tick}
+
+    # 선물 전용 종목 (주식·원자재 무기한 선물 등). 막혀 있는 지역이면 건너뜀.
+    FUTURES_ONLY.clear()
+    if cfg.get("include_futures_only", True):
+        try:
+            finfo = fapi_get("/fapi/v1/exchangeInfo")
+            ftick = {t["symbol"]: float(t["quoteVolume"]) for t in fapi_get("/fapi/v1/ticker/24hr")}
+            for s in finfo["symbols"]:
+                sym = s["symbol"]
+                if (s.get("status") == "TRADING" and s.get("contractType") == "PERPETUAL"
+                        and s.get("quoteAsset") == cfg["quote_asset"] and sym not in base_of
+                        and sym not in cfg["exclude_symbols"] and s.get("baseAsset") not in STABLES):
+                    base_of[sym] = s["baseAsset"]
+                    vol[sym] = ftick.get(sym, 0)
+                    FUTURES_ONLY.add(sym)
+            log(f"선물 전용 종목 {len(FUTURES_ONLY)}개 추가")
+        except Exception as e:
+            log(f"선물 전용 종목은 이 서버에서 불러올 수 없어 건너뜁니다 ({e})")
+
     syms = [s for s in base_of if vol.get(s, 0) >= cfg["min_quote_volume_24h"]]
-    syms.sort(key=lambda s: -vol[s])
+    syms.sort(key=lambda s: -vol.get(s, 0))
     return syms, base_of
 
 
 def get_closed_klines(symbol, interval, limit=300):
-    kl = binance_get("/api/v3/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+    if symbol in FUTURES_ONLY:
+        kl = fapi_get("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": min(limit, 1500)})
+    else:
+        kl = binance_get("/api/v3/klines", {"symbol": symbol, "interval": interval, "limit": limit})
     now = int(time.time() * 1000)
     if kl and int(kl[-1][6]) > now:  # 아직 마감 안 된 캔들 제거
         kl = kl[:-1]
@@ -351,7 +386,7 @@ def build_futures_message(symbol, side, r, cfg):
         reasons = r["sell"]
         sl, tp1, tp2 = p + sm * a, p - tm * a / 2, p - tm * a
     risk = abs(sl / p - 1) * 100
-    lev = max(1, min(cfg.get("max_leverage", 5), int(cfg.get("max_loss_pct", 10) / risk))) if risk else 1
+    lev = max(1, min(cfg.get("max_leverage", 10), int(cfg.get("max_loss_pct", 15) / risk))) if risk else 1
     plan = (f"진입가   {fmt_price(p)}\n"
             f"손절가   {fmt_price(sl)}  ({(sl / p - 1) * 100:+.2f}%)\n"
             f"1차 목표 {fmt_price(tp1)}  ({(tp1 / p - 1) * 100:+.2f}%)  ← 절반 익절\n"
