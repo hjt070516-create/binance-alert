@@ -33,33 +33,38 @@ STATE_PATH = os.path.join(HERE, "trade_state.json")
 KST = timezone(timedelta(hours=9))
 
 TRADE_DEFAULTS = {
-    # ── 5분 스캘핑 ──
-    "interval": "5m",                 # 5분봉 마감마다 분석
-    "min_stop_pct": 0.5,              # 손절 폭이 이보다 좁으면 이만큼 넓힘(수수료가 이익을 먹지 않도록)
-    "tp1_r": 1.0,                     # 1차 익절 = 손절 폭의 1배 (절반 청산)
-    "tp2_r": 2.0,                     # (반으로 못 나눌 만큼 작을 때만) 2차 익절 = 손절 폭의 2배
-    "trail_after_tp1": True,          # 1차 익절 후 나머지 절반은 추적 손절로 끝까지 따라감
-    "trail_callback_min": 0.3,        # 추적 손절 간격 최소/최대(%) — 기본은 손절 폭과 같게
-    "trail_callback_max": 5.0,
-    "max_hold_minutes": 60,           # 1차 익절 전: 1시간 지나면 시장가 청산
-    "trail_hold_minutes": 240,        # 1차 익절 후(추적 중): 최대 4시간
-    "reentry_cooldown_min": 30,       # 같은 종목은 청산 후 30분간 재진입 안 함
+    # ── 안드레아 웅거 볼린저 밴드 매매법 ──
+    "interval": "1h",                 # 1시간봉 마감마다 분석 (영상: 스퀴즈 돌파는 1시간봉 이상)
+    "bb_len": 20, "bb_k": 2.0,        # 볼린저 밴드 20, 2
+    "stoch_k": 14, "stoch_smooth": 3, "stoch_d": 3,   # 스토캐스틱 14,3,3
+    # 장세 구분 (영상: 밴드가 평평하거나 좁아지면 횡보장 / 넓어지며 기울면 추세장)
+    "flat_slope_ratio": 0.25,         # 중심선 10봉 기울기 < 밴드폭×0.25 → '평평'
+    # 횡보장 전략: 밴드 밖 → 안으로 복귀 + 스토캐스틱 과매도(20)/과매수(80) 크로스
+    "range_os": 20, "range_ob": 80,
+    "range_strong_os": 10, "range_strong_ob": 90,     # 🔥 극단(10/90)에서 크로스 = 강한 신호
+    "range_min_rr": 0.5,              # 중심선(1차 목표)까지 거리가 손절폭의 0.5배 미만이면 진입 안 함
+    "range_hold_hours": 24,
+    # 스퀴즈 돌파 전략: 좁은 밴드 → 강한 봉이 밴드 밖 마감 + 스토캐스틱 50 위(롱)/아래(숏)
+    "squeeze_pct": 20,                # 밴드폭이 최근 100봉 중 하위 20% = 스퀴즈
+    "strong_body": 0.6,               # '강한 봉' = 몸통이 봉 전체의 60% 이상
+    "strong_body_atr": 0.8,           #            그리고 몸통이 ATR의 0.8배 이상
+    "squeeze_tp1_r": 2.0,             # 영상: 손익비 1:2에서 절반 익절
+    "squeeze_strong_vol": 2.0,        # 🔥 돌파봉 거래량이 평균 2배 이상 = 강한 신호
+    "squeeze_hold_hours": 72,
+    # 공통
+    "min_stop_pct": 0.3,              # 손절 폭 최소 0.3%
+    "reentry_cooldown_min": 180,      # 같은 종목은 청산 후 3시간 재진입 안 함
     "max_positions": 4,               # 동시에 들고 있을 최대 포지션 수
     "reserve_pct": 10.0,              # 총 자금의 10%는 항상 남겨둠 (증거금은 최대 90%까지)
     "daily_loss_limit_pct": 6.0,      # 하루 잔고가 6% 줄면 그날은 신규 진입 중단
-    "move_stop_to_breakeven": True,   # 1차 익절 후 손절을 본전으로
-    # ── 신호 강도별 위험 ──
-    "strong_score": 4,                # 이 점수 이상 = 강한 신호
-    # 보통 신호
-    "risk_per_trade_pct": 3.0,        # 손절 1번에 잔고의 3%
+    "move_stop_to_breakeven": True,   # 1차 익절 후 손절을 본전으로 (안전장치)
+    # ── 위험 (기존과 동일) ──
+    "risk_per_trade_pct": 3.0,        # 보통 신호: 손절 1번에 잔고의 3%
     "max_leverage": 30,
-    # 강한 신호 (개수 제한 없음)
-    "strong_risk_per_trade_pct": 5.0, # 손절 1번에 잔고의 5%
+    "strong_risk_per_trade_pct": 5.0, # 🔥 강한 신호: 잔고의 5% (개수 제한 없음)
     "strong_max_leverage": 50,
-    # 바이낸스 신규 선물 계정은 30일 동안 20배까지만 허용 → 그 전엔 자동으로 20배 상한
-    "new_account_lev_cap": 20,
+    "new_account_lev_cap": 20,        # 신규 선물 계정 30일 동안 20배 제한
     "high_leverage_from": "2026-12-27T05:00:00+00:00",
-    # 레버리지는 '필요한 만큼만' 씀 (상한 이내). 청산가는 항상 손절가보다 2.5배 이상 멀게.
 }
 TRADE_CONFIG_PATH = os.path.join(HERE, "trade_config.json")  # 있으면 위 값을 덮어씀
 
@@ -246,6 +251,101 @@ class Futures:
             return None
 
 
+# ───────────────────────── 웅거 볼린저 전략 ─────────────────────────
+def _sma(v, n):
+    out = list(v)
+    for i in range(n - 1, len(v)):
+        out[i] = sum(v[i - n + 1:i + 1]) / n
+    return out
+
+
+def stochastic(h, l, c, k=14, ks=3, d=3):
+    raw = [50.0] * len(c)
+    for i in range(k - 1, len(c)):
+        hh, ll = max(h[i - k + 1:i + 1]), min(l[i - k + 1:i + 1])
+        raw[i] = 50.0 if hh == ll else (c[i] - ll) / (hh - ll) * 100
+    K = _sma(raw, ks)
+    return K, _sma(K, d)
+
+
+def bands(c, n=20, k=2.0):
+    up, mid, lo = [None] * len(c), [None] * len(c), [None] * len(c)
+    for i in range(n - 1, len(c)):
+        w = c[i - n + 1:i + 1]
+        m = sum(w) / n
+        sd = (sum((x - m) ** 2 for x in w) / n) ** 0.5
+        up[i], mid[i], lo[i] = m + k * sd, m, m - k * sd
+    return up, mid, lo
+
+
+def unger_signals(kl, cfg):
+    """마지막 마감봉에서 웅거 볼린저 신호를 찾는다."""
+    n = len(kl)
+    if n < 130:
+        return []
+    o = [float(x[1]) for x in kl]; h = [float(x[2]) for x in kl]
+    l = [float(x[3]) for x in kl]; c = [float(x[4]) for x in kl]; v = [float(x[5]) for x in kl]
+    up, mid, lo = bands(c, cfg["bb_len"], cfg["bb_k"])
+    width = [(u - d) / m if m else 0 for u, d, m in zip(up[cfg["bb_len"]:], lo[cfg["bb_len"]:], mid[cfg["bb_len"]:])]
+    width = [None] * cfg["bb_len"] + width
+    K, D = stochastic(h, l, c, cfg["stoch_k"], cfg["stoch_smooth"], cfg["stoch_d"])
+    a = ba.atr(h, l, c)[-1]
+    i = n - 1
+    sigs = []
+
+    # 장세 판단
+    slope = abs(mid[i] - mid[i - 10]) / mid[i]
+    flat = slope < cfg["flat_slope_ratio"] * width[i]
+    narrowing = width[i] < width[i - 5]
+    is_range = flat or narrowing
+
+    # ── 스퀴즈 돌파 ──
+    hist = sorted(width[i - 100:i])
+    cut = hist[int(len(hist) * cfg["squeeze_pct"] / 100)]
+    squeezed = min(width[i - 3:i]) <= cut
+    body, rng = abs(c[i] - o[i]), h[i] - l[i]
+    strong_candle = rng > 0 and body >= cfg["strong_body"] * rng and body >= cfg["strong_body_atr"] * a
+    vavg = sum(v[i - 20:i]) / 20
+    vx = v[i] / vavg if vavg else 0
+    if squeezed and strong_candle:
+        if c[i] > up[i] and c[i] > o[i] and K[i] > 50:
+            sigs.append({"kind": "squeeze", "side": "buy", "price": c[i], "sl": l[i], "strong": vx >= cfg["squeeze_strong_vol"],
+                         "rank": vx, "reasons": ["스퀴즈 후 강한 양봉이 상단 밴드 돌파 마감",
+                                                 f"스토캐스틱 {K[i]:.0f} (50 위)", f"거래량 평균의 {vx:.1f}배"]})
+        if c[i] < lo[i] and c[i] < o[i] and K[i] < 50:
+            sigs.append({"kind": "squeeze", "side": "sell", "price": c[i], "sl": h[i], "strong": vx >= cfg["squeeze_strong_vol"],
+                         "rank": vx, "reasons": ["스퀴즈 후 강한 음봉이 하단 밴드 돌파 마감",
+                                                 f"스토캐스틱 {K[i]:.0f} (50 아래)", f"거래량 평균의 {vx:.1f}배"]})
+
+    # ── 횡보장 반등 (추세장에서는 역추세 매매 안 함) ──
+    if is_range and not sigs:
+        was_below = any(c[j] < lo[j] for j in range(i - 3, i))
+        was_above = any(c[j] > up[j] for j in range(i - 3, i))
+        cross_up = K[i] > D[i] and K[i - 1] <= D[i - 1]
+        cross_dn = K[i] < D[i] and K[i - 1] >= D[i - 1]
+        kmin, kmax = min(K[i - 1], K[i]), max(K[i - 1], K[i])
+        if was_below and c[i] > lo[i] and cross_up and kmin < cfg["range_os"]:
+            sl = min(l[i - 3:i + 1]) - 0.1 * a
+            if (mid[i] - c[i]) >= cfg["range_min_rr"] * (c[i] - sl) > 0:
+                sigs.append({"kind": "range", "side": "buy", "price": c[i], "sl": sl, "tp1": mid[i], "tp2": up[i],
+                             "strong": kmin < cfg["range_strong_os"], "rank": 100 - kmin,
+                             "reasons": ["횡보장 (밴드 평평/수축)", "하단 밴드 밖 → 안으로 복귀",
+                                         f"스토캐스틱 과매도 골든크로스 ({kmin:.0f})"]})
+        if was_above and c[i] < up[i] and cross_dn and kmax > cfg["range_ob"]:
+            sl = max(h[i - 3:i + 1]) + 0.1 * a
+            if (c[i] - mid[i]) >= cfg["range_min_rr"] * (sl - c[i]) > 0:
+                sigs.append({"kind": "range", "side": "sell", "price": c[i], "sl": sl, "tp1": mid[i], "tp2": lo[i],
+                             "strong": kmax > cfg["range_strong_ob"], "rank": kmax,
+                             "reasons": ["횡보장 (밴드 평평/수축)", "상단 밴드 밖 → 안으로 복귀",
+                                         f"스토캐스틱 과매수 데드크로스 ({kmax:.0f})"]})
+    return sigs
+
+
+def mid_band_now(kl, cfg):
+    c = [float(x[4]) for x in kl]
+    return c[-1], bands(c, cfg["bb_len"], cfg["bb_k"])[1][-1]
+
+
 # ───────────────────────── 트레이더 ─────────────────────────
 class Trader:
     def __init__(self):
@@ -299,12 +399,12 @@ class Trader:
         return not self.st.get("halted")
 
     # ── 진입 ──
-    def open(self, sym, side, r, wallet, avail, score):
+    def open(self, sym, sig, wallet, avail):
         c = self.cfg
         f = self.fx.filters[sym]
+        side, kind, strong = sig["side"], sig["kind"], sig["strong"]
         d = 1 if side == "buy" else -1
-        a, p = r["atr"], r["price"]
-        strong = score >= c["strong_score"]
+        p = sig["price"]
         risk_pct = c["strong_risk_per_trade_pct"] if strong else c["risk_per_trade_pct"]
         max_lev = c["strong_max_leverage"] if strong else c["max_leverage"]
         # 증거금 예산: 총 자금의 90%를 최대 포지션 수로 나눈 몫, 단 10% 예비금은 절대 건드리지 않음
@@ -314,9 +414,9 @@ class Trader:
         if margin_cap <= 1:
             ba.log(f"{sym} 증거금 예산 부족으로 건너뜀")
             return
-        # 손절 폭 = ATR×배수, 단 최소 min_stop_pct
-        stop_pct = max(c["atr_stop_mult"] * a / p, c["min_stop_pct"] / 100)
-        if stop_pct <= 0:
+        # 손절 폭 = 전략이 정한 손절가까지 거리 (최소 min_stop_pct)
+        stop_pct = max(abs(p - sig["sl"]) / p, c["min_stop_pct"] / 100)
+        if stop_pct <= 0 or stop_pct > 0.15:
             return
         # 청산가가 손절가보다 충분히 멀도록: 레버리지 ≤ 1 / (손절폭 × 2.5)
         try:
@@ -357,8 +457,14 @@ class Trader:
         filled = res.get("executedQty") or qty
         dist = entry * stop_pct
         sl = dec_round(entry - d * dist, f["tick"])
-        tp1 = dec_round(entry + d * dist * c["tp1_r"], f["tick"])
-        tp2 = dec_round(entry + d * dist * c["tp2_r"], f["tick"])
+        if kind == "squeeze":
+            tp1 = dec_round(entry + d * dist * c["squeeze_tp1_r"], f["tick"])
+            tp2 = None                                   # 나머지는 중심선 이탈 시 정리
+        else:
+            tp1 = dec_round(sig["tp1"], f["tick"])       # 1차: 중심선
+            tp2 = dec_round(sig["tp2"], f["tick"])       # 2차: 반대쪽 밴드
+            if (float(tp1) - entry) * d <= 0:            # 이미 중심선을 넘어 체결됐으면 2차만
+                tp1 = tp2
 
         # 손절 주문이 안 걸리면 즉시 청산 (손절 없는 포지션은 절대 두지 않음)
         try:
@@ -374,27 +480,30 @@ class Trader:
                 self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp1, qty=half)
             else:
                 tp1_ok = False
-            if not tp1_ok or not c["trail_after_tp1"]:
+            if tp2 is not None:
                 self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp2, close=True)
+            elif not tp1_ok:
+                self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp1, close=True)
         except Exception as e:
             self.say(f"⚠️ {sym} 익절 주문 일부 실패 (손절은 걸려 있어요)\n{e}")
 
         self.st["open"][sym] = {"side": side, "qty": float(filled), "entry": entry, "sl_algo": sl_res.get("algoId"),
                                 "be_done": not tp1_ok, "since": int(time.time() * 1000), "tick": f["tick"],
-                                "step": f["step"], "strong": strong, "stop_pct": stop_pct}
+                                "step": f["step"], "strong": strong, "stop_pct": stop_pct, "kind": kind}
         save_state(self.st)
         label = "🟢 롱 진입" if d == 1 else "🔴 숏 진입"
-        reasons = r["buy"] if d == 1 else r["sell"]
+        reasons = sig["reasons"]
         margin = float(filled) * entry / lev
         loss = float(filled) * dist
         real_risk = loss / wallet * 100 if wallet else 0
-        tier = (f"🔥 강한 신호 (점수 {score})" if strong else f"보통 신호 (점수 {score})") + f" · 손절 시 잔고의 {real_risk:.1f}%"
+        name = "🚀 스퀴즈 돌파" if kind == "squeeze" else "📊 횡보장 반등"
+        tier = f"{name} · " + ("🔥 강한 신호" if strong else "보통 신호") + f" · 손절 시 잔고의 {real_risk:.1f}%"
         self.say(f"{label}  {sym}  {lev}배\n{tier}\n"
                  + "\n".join(f"• {x}" for x in reasons)
                  + f"\n\n진입가   {entry:g}\n수량     {filled} (약 {float(filled) * entry:,.1f} USDT, 증거금 {margin:,.1f})"
                  f"\n손절가   {sl}  (손실 약 {loss:,.2f} USDT)"
-                 f"\n1차 익절 {tp1}" + (" (절반)" if tp1_ok else "")
-                 + ("\n나머지 절반 추적 손절로 끝까지 따라감" if tp1_ok and c["trail_after_tp1"] else f"\n2차 익절 {tp2}"))
+                 + (f"\n1차 익절 {tp1} (손익비 1:{c['squeeze_tp1_r']:g}, 절반)\n나머지: 1시간봉이 중심선 반대로 마감하면 정리"
+                    if kind == "squeeze" else f"\n1차 익절 {tp1} (중심선, 절반)\n2차 익절 {tp2} (반대쪽 밴드)"))
 
     # ── 보유 포지션 관리 ──
     def manage(self, pos):
@@ -410,7 +519,7 @@ class Trader:
                 continue
             # 시간 초과 → 시장가 청산 (스캘핑은 오래 들고 있지 않음)
             held_min = (time.time() * 1000 - info["since"]) / 60000
-            limit_min = self.cfg["trail_hold_minutes"] if info.get("be_done") else self.cfg["max_hold_minutes"]
+            limit_min = 60 * (self.cfg["squeeze_hold_hours"] if info.get("kind") == "squeeze" else self.cfg["range_hold_hours"])
             if held_min > limit_min and not info.get("time_exit"):
                 try:
                     self.fx.cancel_all_algo(sym)
@@ -435,24 +544,30 @@ class Trader:
                             pass
                     info.update(sl_algo=new.get("algoId"), be_done=True)
                     msg = f"🔒 {sym} 1차 익절 완료 → 손절가를 본전({be})으로 옮겼어요"
-                    if self.cfg["trail_after_tp1"]:
-                        cb = min(self.cfg["trail_callback_max"],
-                                 max(self.cfg["trail_callback_min"], info.get("stop_pct", 0.01) * 100))
-                        try:
-                            self.fx.trailing(sym, c_side, dec_floor(abs(p["amt"]), info.get("step", "0.001")), cb)
-                            msg += f"\n📈 나머지는 고점 대비 {cb:.1f}% 되돌리면 청산 (계속 오르면 계속 따라감)"
-                        except Exception as e:
-                            r2 = dec_round(info["entry"] * (1 + (1 if info["side"] == "buy" else -1)
-                                                            * info.get("stop_pct", 0.01) * self.cfg["tp2_r"]), info["tick"])
-                            try:
-                                self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", r2, close=True)
-                            except Exception:
-                                pass
-                            msg += f"\n(추적 손절 실패 → 2차 익절 {r2}로 대신 걸었어요: {e})"
+                    if info.get("kind") == "squeeze":
+                        msg += "\n📈 나머지는 1시간봉이 중심선 반대로 마감할 때 정리해요"
                     self.say(msg)
                 except Exception as e:
                     ba.log(f"{sym} 본전 이동 실패: {e}")
         # 수동으로 연 포지션 등 봇이 모르는 포지션은 건드리지 않음
+        save_state(self.st)
+
+    def mid_exits(self, pos):
+        """스퀴즈 돌파: 1차 익절 후 남은 물량은 1시간봉이 중심선 반대로 마감하면 정리 (영상 규칙)."""
+        for sym, info in list(self.st["open"].items()):
+            p = pos.get(sym)
+            if not p or info.get("kind") != "squeeze" or not info.get("be_done") or info.get("time_exit"):
+                continue
+            try:
+                close, mid = mid_band_now(ba.get_closed_klines(sym, self.cfg["interval"], 60), self.cfg)
+                if (info["side"] == "buy" and close < mid) or (info["side"] == "sell" and close > mid):
+                    self.fx.cancel_all_algo(sym)
+                    self.fx.market(sym, "SELL" if p["amt"] > 0 else "BUY",
+                                   dec_floor(abs(p["amt"]), info.get("step", "0.001")), reduce=True)
+                    info["time_exit"] = True
+                    self.say(f"📉 {sym} 중심선 이탈 → 나머지 물량 정리했어요")
+            except Exception as e:
+                ba.log(f"{sym} 중심선 확인 실패: {e}")
         save_state(self.st)
 
     def close_all(self):
@@ -521,6 +636,7 @@ class Trader:
         wallet, avail, _ = self.fx.balance()
         pos = self.fx.positions()
         self.manage(pos)
+        self.mid_exits(pos)
         can_trade = self.daily_guard(wallet) and not self.st.get("paused")
         slots = self.cfg["max_positions"] - len(pos)
         if not can_trade or slots <= 0:
@@ -534,22 +650,25 @@ class Trader:
         for s_ in [k for k, t in recent.items() if time.time() - t > cool]:
             del recent[s_]
         tradable = [s for s in syms if s in self.fx.filters and s not in pos and s not in recent]
+        def scan(sym):
+            try:
+                return sym, unger_signals(ba.get_closed_klines(sym, self.cfg["interval"], 300), self.cfg)
+            except Exception as e:
+                ba.log(f"{sym} 분석 실패: {e}")
+                return sym, []
         with ThreadPoolExecutor(max_workers=self.cfg["max_workers"]) as ex:
-            for sym, r in ex.map(lambda s: ba._safe_scan(s, self.cfg), tradable):
-                if not r:
-                    continue
-                for side in ("buy", "sell"):
-                    if r[f"{side}_score"] >= self.cfg["min_score"]:
-                        cands.append((r[f"{side}_score"], sym, side, r))
-        cands.sort(key=lambda x: -x[0])
-        for score, sym, side, r in cands:
+            for sym, sigs in ex.map(scan, tradable):
+                for sg in sigs:
+                    cands.append((sg["strong"], sg["rank"], sym, sg))
+        cands.sort(key=lambda x: (not x[0], -x[1]))     # 강한 신호 먼저
+        for _, _, sym, sig in cands:
             if slots <= 0:
                 break
             if sym in self.st["open"]:
                 continue
             try:
                 wallet, avail, _ = self.fx.balance()
-                self.open(sym, side, r, wallet, avail, score)
+                self.open(sym, sig, wallet, avail)
                 if sym in self.st["open"]:
                     slots -= 1
             except BinanceError as e:
@@ -566,8 +685,9 @@ class Trader:
         syms, base_of = ba.get_universe(self.cfg)
         self.st.setdefault("open", {})
         self.say(f"🤖 자동매매 시작\n잔고 {wallet:,.2f} USDT · {len(syms)}개 종목 · {self.cfg['interval']}봉\n"
-                 f"손절 시 위험: 보통 {self.cfg['risk_per_trade_pct']:g}% / 🔥강한(점수 {self.cfg['strong_score']}+) {self.cfg['strong_risk_per_trade_pct']:g}%\n"
-                 f"최대 {self.cfg['max_positions']}포지션 · 증거금 최대 {100 - self.cfg['reserve_pct']:g}% · 1차 익절 후 추적 손절 · "
+                 f"📊 횡보장 반등 + 🚀 스퀴즈 돌파 (웅거 볼린저 전략)\n"
+                 f"손절 시 위험: 보통 {self.cfg['risk_per_trade_pct']:g}% / 🔥강한 {self.cfg['strong_risk_per_trade_pct']:g}%\n"
+                 f"최대 {self.cfg['max_positions']}포지션 · 증거금 최대 {100 - self.cfg['reserve_pct']:g}% · "
                  f"하루 한도 -{self.cfg['daily_loss_limit_pct']}%\n명령어: /상태 /정지 /재개 /전체청산")
         step = ba.INTERVAL_MS[self.cfg["interval"]] / 1000
         uni_at = time.time()
