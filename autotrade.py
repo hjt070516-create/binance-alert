@@ -33,12 +33,28 @@ STATE_PATH = os.path.join(HERE, "trade_state.json")
 KST = timezone(timedelta(hours=9))
 
 TRADE_DEFAULTS = {
-    "risk_per_trade_pct": 2.0,        # 손절 1번에 잃는 돈 = 잔고의 2%
+    # ── 5분 스캘핑 ──
+    "interval": "5m",                 # 5분봉 마감마다 분석
+    "min_stop_pct": 0.5,              # 손절 폭이 이보다 좁으면 이만큼 넓힘(수수료가 이익을 먹지 않도록)
+    "tp1_r": 1.0,                     # 1차 익절 = 손절 폭의 1배 (절반 청산)
+    "tp2_r": 2.0,                     # 2차 익절 = 손절 폭의 2배
+    "max_hold_minutes": 60,           # 1시간 안에 끝나지 않으면 시장가 청산
+    "reentry_cooldown_min": 30,       # 같은 종목은 청산 후 30분간 재진입 안 함
     "max_positions": 3,               # 동시에 들고 있을 최대 포지션 수
     "daily_loss_limit_pct": 6.0,      # 하루 잔고가 6% 줄면 그날은 신규 진입 중단
-    "max_margin_per_trade_pct": 20.0, # 한 포지션 증거금은 사용 가능 잔고의 20%까지
     "move_stop_to_breakeven": True,   # 1차 익절 후 손절을 본전으로
+    # ── 신호 강도별 위험 ──
+    "strong_score": 4,                # 이 점수 이상 = 강한 신호
+    # 보통 신호 (지금과 같음)
+    "risk_per_trade_pct": 2.0,        # 손절 1번에 잔고의 2%
+    "max_leverage": 20,               # 손절폭이 좁은 스캘핑에서 2% 위험을 맞추려면 필요
+    "max_margin_per_trade_pct": 20.0, # 한 포지션 증거금은 사용 가능 잔고의 20%까지
+    # 강한 신호 (위험 상향)
+    "strong_risk_per_trade_pct": 4.0, # 손절 1번에 잔고의 4%
+    "strong_max_leverage": 30,
+    "strong_max_margin_pct": 35.0,
 }
+TRADE_CONFIG_PATH = os.path.join(HERE, "trade_config.json")  # 있으면 위 값을 덮어씀
 
 
 # ───────────────────────── 공통 ─────────────────────────
@@ -221,8 +237,11 @@ class Futures:
 class Trader:
     def __init__(self):
         load_env()
-        self.cfg = dict(TRADE_DEFAULTS)
-        self.cfg.update(ba.load_config())
+        self.cfg = ba.load_config()
+        self.cfg.update(TRADE_DEFAULTS)
+        if os.path.exists(TRADE_CONFIG_PATH):
+            with open(TRADE_CONFIG_PATH, encoding="utf-8") as f:
+                self.cfg.update(json.load(f))
         key, sec = os.environ.get("BINANCE_API_KEY", ""), os.environ.get("BINANCE_API_SECRET", "")
         if not key or not sec:
             sys.exit(".env 파일에 BINANCE_API_KEY / BINANCE_API_SECRET 이 없습니다. setup_server.sh 를 실행하세요.")
@@ -267,18 +286,23 @@ class Trader:
         return not self.st.get("halted")
 
     # ── 진입 ──
-    def open(self, sym, side, r, wallet, avail):
+    def open(self, sym, side, r, wallet, avail, score):
+        c = self.cfg
         f = self.fx.filters[sym]
         d = 1 if side == "buy" else -1
         a, p = r["atr"], r["price"]
-        sm, tm = self.cfg["atr_stop_mult"], self.cfg["atr_target_mult"]
-        stop_pct = sm * a / p
+        strong = score >= c["strong_score"]
+        risk_pct = c["strong_risk_per_trade_pct"] if strong else c["risk_per_trade_pct"]
+        max_lev = c["strong_max_leverage"] if strong else c["max_leverage"]
+        margin_cap = c["strong_max_margin_pct"] if strong else c["max_margin_per_trade_pct"]
+        # 손절 폭 = ATR×배수, 단 최소 min_stop_pct
+        stop_pct = max(c["atr_stop_mult"] * a / p, c["min_stop_pct"] / 100)
         if stop_pct <= 0:
             return
-        lev = max(1, min(self.cfg["max_leverage"], int(self.cfg["max_loss_pct"] / (stop_pct * 100)),
-                         self.fx.max_leverage(sym)))
-        notional = wallet * self.cfg["risk_per_trade_pct"] / 100 / stop_pct
-        notional = min(notional, avail * self.cfg["max_margin_per_trade_pct"] / 100 * lev)
+        # 청산가가 손절가보다 충분히 멀도록: 레버리지 ≤ 1 / (손절폭 × 2.5)
+        lev = max(1, min(max_lev, int(1 / (stop_pct * 2.5)), self.fx.max_leverage(sym)))
+        notional = wallet * risk_pct / 100 / stop_pct
+        notional = min(notional, avail * margin_cap / 100 * lev)
         qty = dec_floor(min(notional / p, f["max_qty"]), f["step"])
         if float(qty) < f["min_qty"] or float(qty) * p < f["min_notional"]:
             ba.log(f"{sym} 잔고 부족으로 건너뜀 (필요 최소 {f['min_notional']} USDT)")
@@ -289,9 +313,10 @@ class Trader:
         res = self.fx.market(sym, o_side, qty)
         entry = float(res.get("avgPrice") or 0) or p
         filled = res.get("executedQty") or qty
-        sl = dec_round(entry - d * sm * a, f["tick"])
-        tp1 = dec_round(entry + d * tm * a / 2, f["tick"])
-        tp2 = dec_round(entry + d * tm * a, f["tick"])
+        dist = entry * stop_pct
+        sl = dec_round(entry - d * dist, f["tick"])
+        tp1 = dec_round(entry + d * dist * c["tp1_r"], f["tick"])
+        tp2 = dec_round(entry + d * dist * c["tp2_r"], f["tick"])
 
         # 손절 주문이 안 걸리면 즉시 청산 (손절 없는 포지션은 절대 두지 않음)
         try:
@@ -312,15 +337,19 @@ class Trader:
             self.say(f"⚠️ {sym} 익절 주문 일부 실패 (손절은 걸려 있어요)\n{e}")
 
         self.st["open"][sym] = {"side": side, "qty": float(filled), "entry": entry, "sl_algo": sl_res.get("algoId"),
-                                "be_done": not tp1_ok, "since": int(time.time() * 1000), "tick": f["tick"]}
+                                "be_done": not tp1_ok, "since": int(time.time() * 1000), "tick": f["tick"],
+                                "step": f["step"], "strong": strong}
         save_state(self.st)
         label = "🟢 롱 진입" if d == 1 else "🔴 숏 진입"
         reasons = r["buy"] if d == 1 else r["sell"]
         margin = float(filled) * entry / lev
-        self.say(f"{label}  {sym}  {lev}배\n"
+        loss = float(filled) * dist
+        real_risk = loss / wallet * 100 if wallet else 0
+        tier = (f"🔥 강한 신호 (점수 {score})" if strong else f"보통 신호 (점수 {score})") + f" · 손절 시 잔고의 {real_risk:.1f}%"
+        self.say(f"{label}  {sym}  {lev}배\n{tier}\n"
                  + "\n".join(f"• {x}" for x in reasons)
                  + f"\n\n진입가   {entry:g}\n수량     {filled} (약 {float(filled) * entry:,.1f} USDT, 증거금 {margin:,.1f})"
-                 f"\n손절가   {sl}  (손실 약 {wallet * self.cfg['risk_per_trade_pct'] / 100:,.1f} USDT)"
+                 f"\n손절가   {sl}  (손실 약 {loss:,.2f} USDT)"
                  f"\n1차 익절 {tp1}" + (" (절반)" if tp1_ok else "") + f"\n2차 익절 {tp2}")
 
     # ── 보유 포지션 관리 ──
@@ -333,6 +362,19 @@ class Trader:
                 emoji = "✅" if (pnl or 0) > 0 else "❌"
                 self.say(f"{emoji} {sym} 포지션 종료" + (f"\n손익 {pnl:+,.2f} USDT (수수료 포함)" if pnl is not None else ""))
                 del self.st["open"][sym]
+                self.st.setdefault("recent", {})[sym] = time.time()
+                continue
+            # 시간 초과 → 시장가 청산 (스캘핑은 오래 들고 있지 않음)
+            held_min = (time.time() * 1000 - info["since"]) / 60000
+            if held_min > self.cfg["max_hold_minutes"] and not info.get("time_exit"):
+                try:
+                    self.fx.cancel_all_algo(sym)
+                    self.fx.market(sym, "SELL" if p["amt"] > 0 else "BUY",
+                                   dec_floor(abs(p["amt"]), info.get("step", "0.001")), reduce=True)
+                    info["time_exit"] = True
+                    self.say(f"⏱ {sym} {self.cfg['max_hold_minutes']}분이 지나 시장가로 정리했어요")
+                except Exception as e:
+                    ba.log(f"{sym} 시간 청산 실패: {e}")
                 continue
             # 1차 익절 체결 → 손절을 본전으로
             if (self.cfg["move_stop_to_breakeven"] and not info["be_done"]
@@ -427,7 +469,11 @@ class Trader:
 
         from concurrent.futures import ThreadPoolExecutor
         cands = []
-        tradable = [s for s in syms if s in self.fx.filters and s not in pos]
+        recent = self.st.get("recent", {})
+        cool = self.cfg["reentry_cooldown_min"] * 60
+        for s_ in [k for k, t in recent.items() if time.time() - t > cool]:
+            del recent[s_]
+        tradable = [s for s in syms if s in self.fx.filters and s not in pos and s not in recent]
         with ThreadPoolExecutor(max_workers=self.cfg["max_workers"]) as ex:
             for sym, r in ex.map(lambda s: ba._safe_scan(s, self.cfg), tradable):
                 if not r:
@@ -443,9 +489,13 @@ class Trader:
                 continue
             try:
                 wallet, avail, _ = self.fx.balance()
-                self.open(sym, side, r, wallet, avail)
+                self.open(sym, side, r, wallet, avail, score)
                 if sym in self.st["open"]:
                     slots -= 1
+            except BinanceError as e:
+                self.say(f"⚠️ {sym} 진입 실패\n{e}")
+                if e.code in (-4168, -2015, -2019, -4046) or e.status in (401, 451):
+                    break  # 계정 설정 문제는 같은 오류가 반복되니 이번 회차는 중단
             except Exception as e:
                 self.say(f"⚠️ {sym} 진입 실패\n{e}")
         ba.log(f"스캔 {len(tradable)}개, 후보 {len(cands)}개, 보유 {len(self.st['open'])}개")
@@ -456,7 +506,8 @@ class Trader:
         syms, base_of = ba.get_universe(self.cfg)
         self.st.setdefault("open", {})
         self.say(f"🤖 자동매매 시작\n잔고 {wallet:,.2f} USDT · {len(syms)}개 종목 · {self.cfg['interval']}봉\n"
-                 f"1회 손실 {self.cfg['risk_per_trade_pct']}% · 최대 {self.cfg['max_positions']}포지션 · "
+                 f"보통 신호 {self.cfg['risk_per_trade_pct']:g}% / 🔥강한 신호(점수 {self.cfg['strong_score']}+) {self.cfg['strong_risk_per_trade_pct']:g}% · "
+                 f"최대 {self.cfg['max_positions']}포지션 · 최대 보유 {self.cfg['max_hold_minutes']}분 · "
                  f"하루 한도 -{self.cfg['daily_loss_limit_pct']}%\n명령어: /상태 /정지 /재개 /전체청산")
         step = ba.INTERVAL_MS[self.cfg["interval"]] / 1000
         uni_at = time.time()
