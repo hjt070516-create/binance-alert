@@ -37,22 +37,26 @@ TRADE_DEFAULTS = {
     "interval": "5m",                 # 5분봉 마감마다 분석
     "min_stop_pct": 0.5,              # 손절 폭이 이보다 좁으면 이만큼 넓힘(수수료가 이익을 먹지 않도록)
     "tp1_r": 1.0,                     # 1차 익절 = 손절 폭의 1배 (절반 청산)
-    "tp2_r": 2.0,                     # 2차 익절 = 손절 폭의 2배
-    "max_hold_minutes": 60,           # 1시간 안에 끝나지 않으면 시장가 청산
+    "tp2_r": 2.0,                     # (반으로 못 나눌 만큼 작을 때만) 2차 익절 = 손절 폭의 2배
+    "trail_after_tp1": True,          # 1차 익절 후 나머지 절반은 추적 손절로 끝까지 따라감
+    "trail_callback_min": 0.3,        # 추적 손절 간격 최소/최대(%) — 기본은 손절 폭과 같게
+    "trail_callback_max": 5.0,
+    "max_hold_minutes": 60,           # 1차 익절 전: 1시간 지나면 시장가 청산
+    "trail_hold_minutes": 240,        # 1차 익절 후(추적 중): 최대 4시간
     "reentry_cooldown_min": 30,       # 같은 종목은 청산 후 30분간 재진입 안 함
-    "max_positions": 3,               # 동시에 들고 있을 최대 포지션 수
+    "max_positions": 4,               # 동시에 들고 있을 최대 포지션 수
+    "reserve_pct": 10.0,              # 총 자금의 10%는 항상 남겨둠 (증거금은 최대 90%까지)
     "daily_loss_limit_pct": 6.0,      # 하루 잔고가 6% 줄면 그날은 신규 진입 중단
     "move_stop_to_breakeven": True,   # 1차 익절 후 손절을 본전으로
     # ── 신호 강도별 위험 ──
     "strong_score": 4,                # 이 점수 이상 = 강한 신호
-    # 보통 신호 (지금과 같음)
-    "risk_per_trade_pct": 2.0,        # 손절 1번에 잔고의 2%
-    "max_leverage": 20,               # 손절폭이 좁은 스캘핑에서 2% 위험을 맞추려면 필요
-    "max_margin_per_trade_pct": 20.0, # 한 포지션 증거금은 사용 가능 잔고의 20%까지
-    # 강한 신호 (위험 상향)
-    "strong_risk_per_trade_pct": 4.0, # 손절 1번에 잔고의 4%
-    "strong_max_leverage": 30,
-    "strong_max_margin_pct": 35.0,
+    # 보통 신호
+    "risk_per_trade_pct": 3.0,        # 손절 1번에 잔고의 3%
+    "max_leverage": 30,
+    # 강한 신호 (개수 제한 없음)
+    "strong_risk_per_trade_pct": 5.0, # 손절 1번에 잔고의 5%
+    "strong_max_leverage": 50,
+    # 레버리지는 '필요한 만큼만' 씀 (상한 이내). 청산가는 항상 손절가보다 2.5배 이상 멀게.
 }
 TRADE_CONFIG_PATH = os.path.join(HERE, "trade_config.json")  # 있으면 위 값을 덮어씀
 
@@ -211,6 +215,12 @@ class Futures:
             "closePosition": "true" if close else None,
             "quantity": None if close else qty, "reduceOnly": None if close else "true"}, signed=True)
 
+    def trailing(self, symbol, side, qty, callback_pct):
+        return self.req("POST", "/fapi/v1/algoOrder", {
+            "algoType": "CONDITIONAL", "symbol": symbol, "side": side, "type": "TRAILING_STOP_MARKET",
+            "quantity": qty, "reduceOnly": "true", "callbackRate": f"{callback_pct:.1f}",
+            "workingType": "MARK_PRICE"}, signed=True)
+
     def cancel_algo(self, algo_id):
         return self.req("DELETE", "/fapi/v1/algoOrder", {"algoId": algo_id}, signed=True)
 
@@ -294,15 +304,25 @@ class Trader:
         strong = score >= c["strong_score"]
         risk_pct = c["strong_risk_per_trade_pct"] if strong else c["risk_per_trade_pct"]
         max_lev = c["strong_max_leverage"] if strong else c["max_leverage"]
-        margin_cap = c["strong_max_margin_pct"] if strong else c["max_margin_per_trade_pct"]
+        # 증거금 예산: 총 자금의 90%를 최대 포지션 수로 나눈 몫, 단 10% 예비금은 절대 건드리지 않음
+        share = wallet * (1 - c["reserve_pct"] / 100) / c["max_positions"]
+        spare = avail - wallet * c["reserve_pct"] / 100
+        margin_cap = min(share, spare)
+        if margin_cap <= 1:
+            ba.log(f"{sym} 증거금 예산 부족으로 건너뜀")
+            return
         # 손절 폭 = ATR×배수, 단 최소 min_stop_pct
         stop_pct = max(c["atr_stop_mult"] * a / p, c["min_stop_pct"] / 100)
         if stop_pct <= 0:
             return
         # 청산가가 손절가보다 충분히 멀도록: 레버리지 ≤ 1 / (손절폭 × 2.5)
-        lev = max(1, min(max_lev, int(1 / (stop_pct * 2.5)), self.fx.max_leverage(sym)))
         notional = wallet * risk_pct / 100 / stop_pct
-        notional = min(notional, avail * margin_cap / 100 * lev)
+        need = int(notional / margin_cap) + 1          # 이 예산으로 이 크기를 잡는 데 필요한 레버리지
+        lev = max(1, min(need, max_lev, int(1 / (stop_pct * 2.5)), self.fx.max_leverage(sym)))
+        notional = min(notional, margin_cap * lev)
+        if notional * stop_pct < wallet * risk_pct / 100 * 0.4:   # 목표 위험의 40%도 못 채우면 의미 없는 진입
+            ba.log(f"{sym} 남은 증거금 예산이 작아 건너뜀")
+            return
         qty = dec_floor(min(notional / p, f["max_qty"]), f["step"])
         if float(qty) < f["min_qty"] or float(qty) * p < f["min_notional"]:
             ba.log(f"{sym} 잔고 부족으로 건너뜀 (필요 최소 {f['min_notional']} USDT)")
@@ -332,13 +352,14 @@ class Trader:
                 self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp1, qty=half)
             else:
                 tp1_ok = False
-            self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp2, close=True)
+            if not tp1_ok or not c["trail_after_tp1"]:
+                self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp2, close=True)
         except Exception as e:
             self.say(f"⚠️ {sym} 익절 주문 일부 실패 (손절은 걸려 있어요)\n{e}")
 
         self.st["open"][sym] = {"side": side, "qty": float(filled), "entry": entry, "sl_algo": sl_res.get("algoId"),
                                 "be_done": not tp1_ok, "since": int(time.time() * 1000), "tick": f["tick"],
-                                "step": f["step"], "strong": strong}
+                                "step": f["step"], "strong": strong, "stop_pct": stop_pct}
         save_state(self.st)
         label = "🟢 롱 진입" if d == 1 else "🔴 숏 진입"
         reasons = r["buy"] if d == 1 else r["sell"]
@@ -350,7 +371,8 @@ class Trader:
                  + "\n".join(f"• {x}" for x in reasons)
                  + f"\n\n진입가   {entry:g}\n수량     {filled} (약 {float(filled) * entry:,.1f} USDT, 증거금 {margin:,.1f})"
                  f"\n손절가   {sl}  (손실 약 {loss:,.2f} USDT)"
-                 f"\n1차 익절 {tp1}" + (" (절반)" if tp1_ok else "") + f"\n2차 익절 {tp2}")
+                 f"\n1차 익절 {tp1}" + (" (절반)" if tp1_ok else "")
+                 + ("\n나머지 절반 추적 손절로 끝까지 따라감" if tp1_ok and c["trail_after_tp1"] else f"\n2차 익절 {tp2}"))
 
     # ── 보유 포지션 관리 ──
     def manage(self, pos):
@@ -366,13 +388,14 @@ class Trader:
                 continue
             # 시간 초과 → 시장가 청산 (스캘핑은 오래 들고 있지 않음)
             held_min = (time.time() * 1000 - info["since"]) / 60000
-            if held_min > self.cfg["max_hold_minutes"] and not info.get("time_exit"):
+            limit_min = self.cfg["trail_hold_minutes"] if info.get("be_done") else self.cfg["max_hold_minutes"]
+            if held_min > limit_min and not info.get("time_exit"):
                 try:
                     self.fx.cancel_all_algo(sym)
                     self.fx.market(sym, "SELL" if p["amt"] > 0 else "BUY",
                                    dec_floor(abs(p["amt"]), info.get("step", "0.001")), reduce=True)
                     info["time_exit"] = True
-                    self.say(f"⏱ {sym} {self.cfg['max_hold_minutes']}분이 지나 시장가로 정리했어요")
+                    self.say(f"⏱ {sym} {limit_min}분이 지나 시장가로 정리했어요")
                 except Exception as e:
                     ba.log(f"{sym} 시간 청산 실패: {e}")
                 continue
@@ -389,7 +412,22 @@ class Trader:
                         except Exception:
                             pass
                     info.update(sl_algo=new.get("algoId"), be_done=True)
-                    self.say(f"🔒 {sym} 1차 익절 완료 → 손절가를 본전({be})으로 옮겼어요")
+                    msg = f"🔒 {sym} 1차 익절 완료 → 손절가를 본전({be})으로 옮겼어요"
+                    if self.cfg["trail_after_tp1"]:
+                        cb = min(self.cfg["trail_callback_max"],
+                                 max(self.cfg["trail_callback_min"], info.get("stop_pct", 0.01) * 100))
+                        try:
+                            self.fx.trailing(sym, c_side, dec_floor(abs(p["amt"]), info.get("step", "0.001")), cb)
+                            msg += f"\n📈 나머지는 고점 대비 {cb:.1f}% 되돌리면 청산 (계속 오르면 계속 따라감)"
+                        except Exception as e:
+                            r2 = dec_round(info["entry"] * (1 + (1 if info["side"] == "buy" else -1)
+                                                            * info.get("stop_pct", 0.01) * self.cfg["tp2_r"]), info["tick"])
+                            try:
+                                self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", r2, close=True)
+                            except Exception:
+                                pass
+                            msg += f"\n(추적 손절 실패 → 2차 익절 {r2}로 대신 걸었어요: {e})"
+                    self.say(msg)
                 except Exception as e:
                     ba.log(f"{sym} 본전 이동 실패: {e}")
         # 수동으로 연 포지션 등 봇이 모르는 포지션은 건드리지 않음
@@ -506,8 +544,8 @@ class Trader:
         syms, base_of = ba.get_universe(self.cfg)
         self.st.setdefault("open", {})
         self.say(f"🤖 자동매매 시작\n잔고 {wallet:,.2f} USDT · {len(syms)}개 종목 · {self.cfg['interval']}봉\n"
-                 f"보통 신호 {self.cfg['risk_per_trade_pct']:g}% / 🔥강한 신호(점수 {self.cfg['strong_score']}+) {self.cfg['strong_risk_per_trade_pct']:g}% · "
-                 f"최대 {self.cfg['max_positions']}포지션 · 최대 보유 {self.cfg['max_hold_minutes']}분 · "
+                 f"손절 시 위험: 보통 {self.cfg['risk_per_trade_pct']:g}% / 🔥강한(점수 {self.cfg['strong_score']}+) {self.cfg['strong_risk_per_trade_pct']:g}%\n"
+                 f"최대 {self.cfg['max_positions']}포지션 · 증거금 최대 {100 - self.cfg['reserve_pct']:g}% · 1차 익절 후 추적 손절 · "
                  f"하루 한도 -{self.cfg['daily_loss_limit_pct']}%\n명령어: /상태 /정지 /재개 /전체청산")
         step = ba.INTERVAL_MS[self.cfg["interval"]] / 1000
         uni_at = time.time()
