@@ -56,6 +56,9 @@ TRADE_DEFAULTS = {
     # 강한 신호 (개수 제한 없음)
     "strong_risk_per_trade_pct": 5.0, # 손절 1번에 잔고의 5%
     "strong_max_leverage": 50,
+    # 바이낸스 신규 선물 계정은 30일 동안 20배까지만 허용 → 그 전엔 자동으로 20배 상한
+    "new_account_lev_cap": 20,
+    "high_leverage_from": "2026-12-27T05:00:00+00:00",
     # 레버리지는 '필요한 만큼만' 씀 (상한 이내). 청산가는 항상 손절가보다 2.5배 이상 멀게.
 }
 TRADE_CONFIG_PATH = os.path.join(HERE, "trade_config.json")  # 있으면 위 값을 덮어씀
@@ -316,6 +319,13 @@ class Trader:
         if stop_pct <= 0:
             return
         # 청산가가 손절가보다 충분히 멀도록: 레버리지 ≤ 1 / (손절폭 × 2.5)
+        try:
+            if datetime.now(timezone.utc) < datetime.fromisoformat(c["high_leverage_from"]):
+                max_lev = min(max_lev, c["new_account_lev_cap"])
+        except Exception:
+            pass
+        if time.time() < self.st.get("lev_cap_until", 0):   # 거래소가 고배율을 거절했으면 하루 동안 20배
+            max_lev = min(max_lev, c["new_account_lev_cap"])
         notional = wallet * risk_pct / 100 / stop_pct
         need = int(notional / margin_cap) + 1          # 이 예산으로 이 크기를 잡는 데 필요한 레버리지
         lev = max(1, min(need, max_lev, int(1 / (stop_pct * 2.5)), self.fx.max_leverage(sym)))
@@ -328,7 +338,19 @@ class Trader:
             ba.log(f"{sym} 잔고 부족으로 건너뜀 (필요 최소 {f['min_notional']} USDT)")
             return
 
-        self.fx.prepare(sym, lev)
+        try:
+            self.fx.prepare(sym, lev)
+        except BinanceError as e:
+            if e.code != -4300 or lev <= c["new_account_lev_cap"]:
+                raise
+            # 계정 레버리지 제한 → 20배로 낮춰서 크기 다시 계산
+            self.st["lev_cap_until"] = time.time() + 86400
+            lev = c["new_account_lev_cap"]
+            notional = min(notional, margin_cap * lev)
+            qty = dec_floor(min(notional / p, f["max_qty"]), f["step"])
+            if float(qty) < f["min_qty"] or float(qty) * p < f["min_notional"]:
+                return
+            self.fx.prepare(sym, lev)
         o_side, c_side = ("BUY", "SELL") if d == 1 else ("SELL", "BUY")
         res = self.fx.market(sym, o_side, qty)
         entry = float(res.get("avgPrice") or 0) or p
