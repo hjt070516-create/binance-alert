@@ -52,6 +52,9 @@ TRADE_DEFAULTS = {
     "squeeze_strong_vol": 2.0,        # 🔥 돌파봉 거래량이 평균 2배 이상 = 강한 신호
     "squeeze_hold_hours": 72,
     # 공통
+    "min_quote_volume_24h": 20000000, # 하루 거래대금 2,000만 달러 이상 코인만 (손절 밀림 방지)
+    "max_signal_age_sec": 180,        # 봉 마감 후 3분이 지난 신호는 무시 (늦은 진입 방지)
+    "trend_filter_4h": True,          # 4시간봉 큰 추세와 반대 방향 진입 금지
     "min_stop_pct": 0.3,              # 손절 폭 최소 0.3%
     "reentry_cooldown_min": 180,      # 같은 종목은 청산 후 3시간 재진입 안 함
     "max_positions": 4,               # 동시에 들고 있을 최대 포지션 수
@@ -278,6 +281,27 @@ def bands(c, n=20, k=2.0):
     return up, mid, lo
 
 
+def trend_4h(kl):
+    """1시간봉을 4시간봉으로 묶어 큰 추세 판단: +1 상승, -1 하락, 0 애매."""
+    H4 = 4 * 3600 * 1000
+    closes, last = [], None
+    for x in kl:
+        g = int(x[0]) // H4
+        if g != last:
+            closes.append(float(x[4]))
+            last = g
+        else:
+            closes[-1] = float(x[4])
+    if len(closes) < 25:
+        return 0
+    e = ba.ema(closes, 20)
+    if closes[-1] > e[-1] and e[-1] > e[-4]:
+        return 1
+    if closes[-1] < e[-1] and e[-1] < e[-4]:
+        return -1
+    return 0
+
+
 def unger_signals(kl, cfg):
     """마지막 마감봉에서 웅거 볼린저 신호를 찾는다."""
     n = len(kl)
@@ -292,6 +316,7 @@ def unger_signals(kl, cfg):
     a = ba.atr(h, l, c)[-1]
     i = n - 1
     sigs = []
+    tr = trend_4h(kl) if cfg.get("trend_filter_4h") else 0
 
     # 장세 판단
     slope = abs(mid[i] - mid[i - 10]) / mid[i]
@@ -308,11 +333,11 @@ def unger_signals(kl, cfg):
     vavg = sum(v[i - 20:i]) / 20
     vx = v[i] / vavg if vavg else 0
     if squeezed and strong_candle:
-        if c[i] > up[i] and c[i] > o[i] and K[i] > 50:
+        if c[i] > up[i] and c[i] > o[i] and K[i] > 50 and tr != -1:
             sigs.append({"kind": "squeeze", "side": "buy", "price": c[i], "sl": l[i], "strong": vx >= cfg["squeeze_strong_vol"],
                          "rank": vx, "reasons": ["스퀴즈 후 강한 양봉이 상단 밴드 돌파 마감",
                                                  f"스토캐스틱 {K[i]:.0f} (50 위)", f"거래량 평균의 {vx:.1f}배"]})
-        if c[i] < lo[i] and c[i] < o[i] and K[i] < 50:
+        if c[i] < lo[i] and c[i] < o[i] and K[i] < 50 and tr != 1:
             sigs.append({"kind": "squeeze", "side": "sell", "price": c[i], "sl": h[i], "strong": vx >= cfg["squeeze_strong_vol"],
                          "rank": vx, "reasons": ["스퀴즈 후 강한 음봉이 하단 밴드 돌파 마감",
                                                  f"스토캐스틱 {K[i]:.0f} (50 아래)", f"거래량 평균의 {vx:.1f}배"]})
@@ -324,14 +349,14 @@ def unger_signals(kl, cfg):
         cross_up = K[i] > D[i] and K[i - 1] <= D[i - 1]
         cross_dn = K[i] < D[i] and K[i - 1] >= D[i - 1]
         kmin, kmax = min(K[i - 1], K[i]), max(K[i - 1], K[i])
-        if was_below and c[i] > lo[i] and cross_up and kmin < cfg["range_os"]:
+        if was_below and c[i] > lo[i] and cross_up and kmin < cfg["range_os"] and tr != -1:
             sl = min(l[i - 3:i + 1]) - 0.1 * a
             if (mid[i] - c[i]) >= cfg["range_min_rr"] * (c[i] - sl) > 0:
                 sigs.append({"kind": "range", "side": "buy", "price": c[i], "sl": sl, "tp1": mid[i], "tp2": up[i],
                              "strong": kmin < cfg["range_strong_os"], "rank": 100 - kmin,
                              "reasons": ["횡보장 (밴드 평평/수축)", "하단 밴드 밖 → 안으로 복귀",
                                          f"스토캐스틱 과매도 골든크로스 ({kmin:.0f})"]})
-        if was_above and c[i] < up[i] and cross_dn and kmax > cfg["range_ob"]:
+        if was_above and c[i] < up[i] and cross_dn and kmax > cfg["range_ob"] and tr != 1:
             sl = max(h[i - 3:i + 1]) + 0.1 * a
             if (c[i] - mid[i]) >= cfg["range_min_rr"] * (sl - c[i]) > 0:
                 sigs.append({"kind": "range", "side": "sell", "price": c[i], "sl": sl, "tp1": mid[i], "tp2": lo[i],
@@ -652,7 +677,10 @@ class Trader:
         tradable = [s for s in syms if s in self.fx.filters and s not in pos and s not in recent]
         def scan(sym):
             try:
-                return sym, unger_signals(ba.get_closed_klines(sym, self.cfg["interval"], 300), self.cfg)
+                kl = ba.get_closed_klines(sym, self.cfg["interval"], 300)
+                if not kl or time.time() * 1000 - int(kl[-1][6]) > self.cfg["max_signal_age_sec"] * 1000:
+                    return sym, []                       # 봉 마감 후 너무 늦었으면 진입 안 함
+                return sym, unger_signals(kl, self.cfg)
             except Exception as e:
                 ba.log(f"{sym} 분석 실패: {e}")
                 return sym, []
@@ -714,12 +742,148 @@ class Trader:
             time.sleep(5)
 
 
+# ───────────────────────── 백테스트 ─────────────────────────
+def fetch_hist(sym, interval, bars):
+    out, end = [], None
+    while len(out) < bars:
+        prm = {"symbol": sym, "interval": interval, "limit": 1000}
+        if end:
+            prm["endTime"] = end
+        try:
+            if sym in ba.FUTURES_ONLY:
+                kl = ba.fapi_get("/fapi/v1/klines", prm)
+            else:
+                kl = ba.binance_get("/api/v3/klines", prm)
+        except Exception:
+            break
+        if not kl:
+            break
+        out = kl + out
+        end = int(kl[0][0]) - 1
+        if len(kl) < 1000:
+            break
+    now = int(time.time() * 1000)
+    if out and int(out[-1][6]) > now:
+        out = out[:-1]
+    return out[-bars:]
+
+
+def simulate(kl, cfg, fee=0.0005, slip=0.0005):
+    """웅거 전략을 과거 봉에 그대로 적용. 결과는 R(손절 1번 = -1R) 단위."""
+    trades, i, n, W = [], 150, len(kl), 150
+    while i < n - 1:
+        sigs = unger_signals(kl[i - W + 1:i + 1], cfg)
+        if not sigs:
+            i += 1
+            continue
+        sg = sigs[0]
+        d = 1 if sg["side"] == "buy" else -1
+        entry = sg["price"] * (1 + d * slip)
+        stop_pct = max(abs(entry - sg["sl"]) / entry, cfg["min_stop_pct"] / 100)
+        if stop_pct > 0.15:
+            i += 1
+            continue
+        dist = entry * stop_pct
+        sl = entry - d * dist
+        if sg["kind"] == "squeeze":
+            tp1, tp2, hold = entry + d * dist * cfg["squeeze_tp1_r"], None, cfg["squeeze_hold_hours"]
+        else:
+            tp1, tp2, hold = sg["tp1"], sg["tp2"], cfg["range_hold_hours"]
+            if (tp1 - entry) * d <= 0:
+                tp1 = tp2
+        left, pnl_r, be, j = 1.0, 0.0, False, i + 1
+        R = lambda px: d * (px - entry) / dist
+        while j < n and j <= i + hold:
+            hi, lo_, cl = float(kl[j][2]), float(kl[j][3]), float(kl[j][4])
+            adverse = lo_ if d == 1 else hi
+            favor = hi if d == 1 else lo_
+            if (adverse - sl) * d <= 0:                       # 손절(또는 본전) — 같은 봉이면 손절 우선
+                pnl_r += left * R(sl * (1 - d * slip)); left = 0
+                break
+            if not be and (favor - tp1) * d >= 0:             # 1차 익절 절반 → 본전 이동
+                pnl_r += 0.5 * R(tp1); left = 0.5; be = True; sl = entry
+            if tp2 is not None and (favor - tp2) * d >= 0:    # 횡보장 2차 익절
+                pnl_r += left * R(tp2); left = 0
+                break
+            if sg["kind"] == "squeeze" and be:                # 스퀴즈: 중심선 반대로 마감하면 정리
+                _, mid = mid_band_now(kl[j - W + 1:j + 1], cfg)
+                if (cl - mid) * d < 0:
+                    pnl_r += left * R(cl * (1 - d * slip)); left = 0
+                    break
+            j += 1
+        if left > 0:                                          # 보유 시간 초과
+            px = float(kl[min(j, n - 1)][4])
+            pnl_r += left * R(px * (1 - d * slip))
+        pnl_r -= 2 * fee / stop_pct                           # 수수료(진입+청산)를 R로 환산
+        trades.append({"t": int(kl[i][0]), "kind": sg["kind"], "strong": sg["strong"], "r": pnl_r})
+        i = j + 1
+    return trades
+
+
+def backtest(top=30, bars=2000):
+    load_env()
+    cfg = ba.load_config()
+    cfg.update(TRADE_DEFAULTS)
+    if os.path.exists(TRADE_CONFIG_PATH):
+        with open(TRADE_CONFIG_PATH, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    syms, _ = ba.get_universe(cfg)
+    syms = syms[:top]
+    days = bars / 24
+    ba.tg_send(cfg, f"🧪 백테스트 시작: 거래대금 상위 {len(syms)}개 종목 · 1시간봉 약 {days:.0f}일\n몇 분 걸려요…")
+    allt = []
+    for k, sym in enumerate(syms):
+        try:
+            kl = fetch_hist(sym, cfg["interval"], bars)
+            tr = simulate(kl, cfg)
+            allt += tr
+            ba.log(f"[{k + 1}/{len(syms)}] {sym}: {len(tr)}회 {sum(t['r'] for t in tr):+.1f}R")
+        except Exception as e:
+            ba.log(f"{sym} 실패: {e}")
+    allt.sort(key=lambda t: t["t"])
+
+    def stats(ts, name):
+        if not ts:
+            return f"{name}: 거래 없음"
+        wins = [t["r"] for t in ts if t["r"] > 0]
+        loss = [t["r"] for t in ts if t["r"] <= 0]
+        tot = sum(t["r"] for t in ts)
+        pf = (sum(wins) / -sum(loss)) if loss and sum(loss) < 0 else float("inf")
+        eq = peak = mdd = 0.0
+        for t in ts:
+            eq += t["r"]; peak = max(peak, eq); mdd = max(mdd, peak - eq)
+        return (f"{name}: {len(ts)}회 · 승률 {len(wins) / len(ts) * 100:.0f}% · "
+                f"평균 {tot / len(ts):+.2f}R · 합계 {tot:+.1f}R · PF {pf:.2f} · 최대낙폭 {mdd:.1f}R")
+
+    risk = cfg["risk_per_trade_pct"]
+    tot = sum(t["r"] for t in allt)
+    per_trade = tot / len(allt) if allt else 0
+    verdict = ("✅ 플러스 — 소액으로 실전 가능" if per_trade > 0.1 else
+               "⚠️ 거의 본전 — 수수료·미끄러짐에 지기 쉬움" if per_trade > -0.05 else
+               "❌ 마이너스 — 이 설정으로 실전 매매 비추천")
+    msg = ("🧪 백테스트 결과 (웅거 볼린저, 수수료·미끄러짐 포함)\n"
+           f"기간 약 {days:.0f}일 · 상위 {len(syms)}개 종목\n\n"
+           + "\n".join([stats(allt, "전체"),
+                        stats([t for t in allt if t["kind"] == "range"], "📊 횡보장"),
+                        stats([t for t in allt if t["kind"] == "squeeze"], "🚀 스퀴즈"),
+                        stats([t for t in allt if t["strong"]], "🔥 강한 신호")])
+           + f"\n\n1R = 손절 1번 (보통 {risk:g}%). 합계 {tot:+.1f}R ≈ 잔고 {tot * risk:+.0f}% (포지션 겹침 무시한 단순 합)\n"
+           f"판정: {verdict}")
+    print(msg)
+    ba.tg_send(cfg, msg)
+
+
 def main():
     ap = argparse.ArgumentParser(description="바이낸스 선물 자동매매")
     ap.add_argument("--check", action="store_true", help="연결·잔고 점검만")
     ap.add_argument("--status", action="store_true", help="잔고·포지션 보기")
     ap.add_argument("--close-all", action="store_true", help="모든 포지션 즉시 청산")
+    ap.add_argument("--backtest", action="store_true", help="과거 데이터로 전략 검증 (텔레그램으로 결과)")
+    ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--bars", type=int, default=2000)
     args = ap.parse_args()
+    if args.backtest:
+        return backtest(args.top, args.bars)
     t = Trader()
     if args.check:
         w, a = t.check()
