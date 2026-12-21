@@ -73,6 +73,8 @@ TRADE_DEFAULTS = {
     "pyramid_on_profit": True,
     "pyramid_trigger_r": 2.0,
     "pyramid_ratio": 0.5,
+    # ── 연속 손실 시 자동으로 위험 줄이기 (이기면 바로 원래대로) ──
+    "streak_risk_steps": [[2, 0.67], [4, 0.5]],   # 연속 2패 → 위험 ×0.67 (3%→2%), 연속 4패 → ×0.5 (3%→1.5%)
     # 계속 손실 나는 코인 차단
     "loss_streak_block": 2,           # 같은 코인이 연속 2번 손실이면
     "loss_block_days": 7,             # 7일 동안 그 코인은 진입 안 함
@@ -464,7 +466,7 @@ class Trader:
         side, kind, strong = sig["side"], sig["kind"], sig["strong"]
         d = 1 if side == "buy" else -1
         p = sig["price"]
-        risk_pct = c["strong_risk_per_trade_pct"] if strong else c["risk_per_trade_pct"]
+        risk_pct = (c["strong_risk_per_trade_pct"] if strong else c["risk_per_trade_pct"]) * self.risk_mult()
         max_lev = c["strong_max_leverage"] if strong else c["max_leverage"]
         # 증거금 예산: 총 자금의 90%를 최대 포지션 수로 나눈 몫, 단 10% 예비금은 절대 건드리지 않음
         share = wallet * (1 - c["reserve_pct"] / 100) / c["max_positions"]
@@ -659,11 +661,30 @@ class Trader:
         rec["trades"] += 1
         rec["pnl"] = round(rec["pnl"] + pnl, 4)
         rec["streak"] = rec["streak"] + 1 if pnl < 0 else 0
+        # 전체 연속 손실 → 위험 자동 조절
+        before = self.risk_mult()
+        self.st["loss_streak"] = self.st.get("loss_streak", 0) + 1 if pnl < 0 else 0
+        after = self.risk_mult()
+        if after != before:
+            base, strong = self.cfg["risk_per_trade_pct"], self.cfg["strong_risk_per_trade_pct"]
+            if after < before:
+                self.say(f"🛡 {self.st['loss_streak']}번 연속 손실 → 1회 위험을 줄여요\n"
+                         f"보통 {base * after:.1f}% / 🔥강한 {strong * after:.1f}% (이기면 바로 원래대로)")
+            else:
+                self.say(f"💪 수익 거래로 연속 손실 끝 → 1회 위험 원래대로 (보통 {base:g}% / 🔥강한 {strong:g}%)")
         if rec["streak"] >= self.cfg["loss_streak_block"]:
             rec["blocked_until"] = time.time() + self.cfg["loss_block_days"] * 86400
             rec["streak"] = 0
             self.say(f"🚫 {sym} {self.cfg['loss_streak_block']}번 연속 손실 → {self.cfg['loss_block_days']}일 동안 이 코인은 진입 안 해요\n"
                      f"이 코인 누적 손익 {rec['pnl']:+,.2f} USDT ({rec['trades']}회)")
+
+    def risk_mult(self):
+        """연속 손실 횟수에 따라 1회 위험을 줄이는 배수 (1.0 = 원래대로)."""
+        n, m = self.st.get("loss_streak", 0), 1.0
+        for need, mult in self.cfg.get("streak_risk_steps", []):
+            if n >= need:
+                m = mult
+        return m
 
     def blocked(self):
         now = time.time()
@@ -764,6 +785,8 @@ class Trader:
             lines.append(f"{'롱' if p['amt'] > 0 else '숏'} {s}  진입 {p['entry']:g} → {p['mark']:g}  {p['upnl']:+,.2f}")
         if not pos:
             lines.append("보유 포지션 없음")
+        if self.risk_mult() < 1:
+            lines.append(f"🛡 연속 손실 {self.st.get('loss_streak', 0)}번 → 위험 {self.risk_mult() * 100:.0f}%로 축소 중")
         bl = self.blocked()
         if bl:
             lines.append("🚫 차단 중인 코인: " + ", ".join(sorted(bl)))
