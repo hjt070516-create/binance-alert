@@ -62,6 +62,17 @@ TRADE_DEFAULTS = {
     "daily_loss_limit_pct": 6.0,      # 하루 잔고가 6% 줄면 그날은 신규 진입 중단
     "move_stop_to_breakeven": True,   # 1차 익절 후 손절을 본전으로 (안전장치)
     "breakeven_buffer_pct": 0.15,     # 본전 손절은 진입가보다 0.15% 유리하게 (수수료만큼 보전)
+    # ── 추가 매매 ──
+    # 물타기(분할 진입): 처음엔 계획 수량의 60%만 진입 → 손절 방향으로 0.5R 밀리면 나머지 40% 추가.
+    #   손절가는 그대로라 최악의 손실은 원래 계획(1R)보다 작은 0.8R.
+    "scale_in_on_loss": True,
+    "first_entry_ratio": 0.6,
+    "add_on_loss_r": 0.5,
+    # 불타기: 1차 익절 후 수익이 2R 이상이면 남은 수량의 50%를 1번 추가,
+    #   손절을 새 평균 진입가(+수수료) 위로 올려서 추가분까지 손실 없이 보호.
+    "pyramid_on_profit": True,
+    "pyramid_trigger_r": 2.0,
+    "pyramid_ratio": 0.5,
     # 계속 손실 나는 코인 차단
     "loss_streak_block": 2,           # 같은 코인이 연속 2번 손실이면
     "loss_block_days": 7,             # 7일 동안 그 코인은 진입 안 함
@@ -500,6 +511,12 @@ class Trader:
                 return
             self.fx.prepare(sym, lev)
         o_side, c_side = ("BUY", "SELL") if d == 1 else ("SELL", "BUY")
+        add_qty = "0"
+        if c.get("scale_in_on_loss"):
+            first = dec_floor(float(qty) * c["first_entry_ratio"], f["step"])
+            rest = dec_floor(float(qty) - float(first), f["step"])
+            if all(float(x) >= f["min_qty"] and float(x) * p >= f["min_notional"] for x in (first, rest)):
+                qty, add_qty = first, rest
         try:
             res = self.fx.market(sym, o_side, qty)
         except Exception as e:
@@ -532,10 +549,10 @@ class Trader:
             self.say(f"⚠️ {sym} 손절 주문 실패로 바로 청산했어요.\n{e}")
             return
         half = dec_floor(float(filled) / 2, f["step"])
-        tp1_ok = True
+        tp1_ok, tp1_algo = True, None
         try:
             if float(half) >= f["min_qty"] and float(half) * entry >= f["min_notional"]:
-                self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp1, qty=half)
+                tp1_algo = self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", tp1, qty=half).get("algoId")
             else:
                 tp1_ok = False
             if tp2 is not None:
@@ -547,21 +564,94 @@ class Trader:
 
         self.st["open"][sym] = {"side": side, "qty": float(filled), "entry": entry, "sl_algo": sl_res.get("algoId"),
                                 "be_done": not tp1_ok, "since": int(time.time() * 1000), "tick": f["tick"],
-                                "step": f["step"], "strong": strong, "stop_pct": stop_pct, "kind": kind}
+                                "step": f["step"], "strong": strong, "stop_pct": stop_pct, "kind": kind,
+                                "d": d, "dist": dist, "sl": float(sl), "tp1": tp1, "tp1_algo": tp1_algo,
+                                "min_qty": f["min_qty"], "min_notional": f["min_notional"], "lev": lev,
+                                "add_qty": float(add_qty), "added": float(add_qty) <= 0, "pyramided": False}
         save_state(self.st)
         label = "🟢 롱 진입" if d == 1 else "🔴 숏 진입"
         reasons = sig["reasons"]
         margin = float(filled) * entry / lev
-        loss = float(filled) * dist
+        loss = float(filled) * dist + float(add_qty) * dist * (1 - c["add_on_loss_r"])
         real_risk = loss / wallet * 100 if wallet else 0
         name = "🚀 스퀴즈 돌파" if kind == "squeeze" else "📊 횡보장 반등"
         tier = f"{name} · " + ("🔥 강한 신호" if strong else "보통 신호") + f" · 손절 시 잔고의 {real_risk:.1f}%"
         self.say(f"{label}  {sym}  {lev}배\n{tier}\n"
                  + "\n".join(f"• {x}" for x in reasons)
                  + f"\n\n진입가   {entry:g}\n수량     {filled} (약 {float(filled) * entry:,.1f} USDT, 증거금 {margin:,.1f})"
-                 f"\n손절가   {sl}  (손실 약 {loss:,.2f} USDT)"
+                 + (f"\n추가 진입 {add_qty} @ {entry - d * dist * c['add_on_loss_r']:g} (0.5R 밀리면 물타기)" if float(add_qty) > 0 else "")
+                 + f"\n손절가   {sl}  (최대 손실 약 {loss:,.2f} USDT)"
                  + (f"\n1차 익절 {tp1} (손익비 1:{c['squeeze_tp1_r']:g}, 절반)\n나머지: 1시간봉이 중심선 반대로 마감하면 정리"
                     if kind == "squeeze" else f"\n1차 익절 {tp1} (중심선, 절반)\n2차 익절 {tp2} (반대쪽 밴드)"))
+
+    # ── 추가 매매 ──
+    def _replace_tp1(self, sym, info, total):
+        """수량이 바뀌면 1차 익절(절반) 주문을 새 수량에 맞춰 다시 건다."""
+        if not info.get("tp1_algo") or info.get("be_done"):
+            return
+        c_side = "SELL" if info["d"] == 1 else "BUY"
+        half = dec_floor(total / 2, info["step"])
+        try:
+            self.fx.cancel_algo(info["tp1_algo"])
+        except Exception:
+            pass
+        info["tp1_algo"] = self.fx.algo(sym, c_side, "TAKE_PROFIT_MARKET", info["tp1"], qty=half).get("algoId")
+
+    def add_more(self, sym, info, p):
+        if "d" not in info or info.get("time_exit"):
+            return                                            # 이전 버전에서 연 포지션은 건드리지 않음
+        c, d, dist, mark = self.cfg, info["d"], info["dist"], p["mark"]
+        if not mark or not dist:
+            return
+        move_r = d * (mark - info["entry"]) / dist            # +면 수익, -면 손실 (R 단위)
+        o_side, c_side = ("BUY", "SELL") if d == 1 else ("SELL", "BUY")
+
+        # 물타기: 0.5R 밀렸고 아직 손절 전 → 남겨둔 40% 추가 (손절가는 그대로)
+        if (c.get("scale_in_on_loss") and not info["added"] and not info["be_done"]
+                and move_r <= -c["add_on_loss_r"] and d * (mark - info["sl"]) > dist * 0.1):
+            info["added"] = True                              # 실패해도 반복 시도하지 않음
+            save_state(self.st)
+            res = self.fx.market(sym, o_side, dec_floor(info["add_qty"], info["step"]))
+            px = float(res.get("avgPrice") or 0) or mark
+            pos = self.fx.positions().get(sym) or p
+            info["qty"], info["entry"] = abs(pos["amt"]), pos["entry"]
+            self._replace_tp1(sym, info, info["qty"])
+            loss = abs(info["entry"] - info["sl"]) * info["qty"]
+            self.say(f"➕ {sym} 물타기: {info['add_qty']:g} 추가 @ {px:g}\n평균 진입가 {info['entry']:g} · 손절가 그대로 {info['sl']:g}\n"
+                     f"손절 시 손실 약 {loss:,.2f} USDT (처음 계획보다 작음)")
+            return
+
+        # 불타기: 1차 익절 후 2R 이상 → 남은 수량의 50% 추가, 손절을 새 평균가 위로
+        if (c.get("pyramid_on_profit") and info["be_done"] and info.get("tp1_algo") and not info["pyramided"]
+                and move_r >= c["pyramid_trigger_r"] and not self.st.get("paused") and not self.st.get("halted")):
+            add = dec_floor(abs(p["amt"]) * c["pyramid_ratio"], info["step"])
+            if float(add) < info["min_qty"] or float(add) * mark < info["min_notional"]:
+                info["pyramided"] = True
+                return
+            wallet, avail, _ = self.fx.balance()
+            if float(add) * mark / info["lev"] > avail - wallet * c["reserve_pct"] / 100:
+                return                                        # 증거금 여유 없음
+            info["pyramided"] = True
+            save_state(self.st)
+            res = self.fx.market(sym, o_side, add)
+            px = float(res.get("avgPrice") or 0) or mark
+            pos = self.fx.positions().get(sym) or p
+            avg = pos["entry"]
+            new_sl = dec_round(avg * (1 + d * c["breakeven_buffer_pct"] / 100), info["tick"])
+            try:
+                new = self.fx.algo(sym, c_side, "STOP_MARKET", new_sl, close=True)
+            except Exception as e:                            # 새 손절을 못 걸면 추가분을 바로 되돌림
+                self.fx.market(sym, c_side, add, reduce=True)
+                self.say(f"⚠️ {sym} 불타기 후 손절 이동 실패 → 추가분 정리했어요\n{e}")
+                return
+            if info.get("sl_algo"):
+                try:
+                    self.fx.cancel_algo(info["sl_algo"])
+                except Exception:
+                    pass
+            info.update(sl_algo=new.get("algoId"), sl=float(new_sl), qty=abs(pos["amt"]), entry=avg)
+            self.say(f"🔥 {sym} 불타기: {add} 추가 @ {px:g} (수익 {move_r:.1f}R)\n"
+                     f"새 평균 진입가 {avg:g} · 손절을 {new_sl}로 올려서 손실 없이 보호")
 
     # ── 코인별 성적: 연속 손실 코인 차단 ──
     def record_result(self, sym, pnl):
@@ -626,6 +716,11 @@ class Trader:
                     self.say(msg)
                 except Exception as e:
                     ba.log(f"{sym} 본전 이동 실패: {e}")
+            # 추가 매매 (물타기 / 불타기)
+            try:
+                self.add_more(sym, info, p)
+            except Exception as e:
+                ba.log(f"{sym} 추가 매매 실패: {e}")
         # 수동으로 연 포지션 등 봇이 모르는 포지션은 건드리지 않음
         save_state(self.st)
 
