@@ -55,12 +55,16 @@ TRADE_DEFAULTS = {
     "min_quote_volume_24h": 20000000, # 하루 거래대금 2,000만 달러 이상 코인만 (손절 밀림 방지)
     "max_signal_age_sec": 180,        # 봉 마감 후 3분이 지난 신호는 무시 (늦은 진입 방지)
     "trend_filter_4h": True,          # 4시간봉 큰 추세와 반대 방향 진입 금지
-    "min_stop_pct": 0.3,              # 손절 폭 최소 0.3%
+    "min_stop_pct": 0.6,              # 손절 폭 최소 0.6% (0.3%면 왕복 수수료만 손절폭의 1/3 → 계속 손실)
     "reentry_cooldown_min": 180,      # 같은 종목은 청산 후 3시간 재진입 안 함
-    "max_positions": 4,               # 동시에 들고 있을 최대 포지션 수
+    "max_positions": 3,               # 동시에 들고 있을 최대 포지션(코인) 수
     "reserve_pct": 10.0,              # 총 자금의 10%는 항상 남겨둠 (증거금은 최대 90%까지)
     "daily_loss_limit_pct": 6.0,      # 하루 잔고가 6% 줄면 그날은 신규 진입 중단
     "move_stop_to_breakeven": True,   # 1차 익절 후 손절을 본전으로 (안전장치)
+    "breakeven_buffer_pct": 0.15,     # 본전 손절은 진입가보다 0.15% 유리하게 (수수료만큼 보전)
+    # 계속 손실 나는 코인 차단
+    "loss_streak_block": 2,           # 같은 코인이 연속 2번 손실이면
+    "loss_block_days": 7,             # 7일 동안 그 코인은 진입 안 함
     # ── 위험 (기존과 동일) ──
     "risk_per_trade_pct": 3.0,        # 보통 신호: 손절 1번에 잔고의 3%
     "max_leverage": 30,
@@ -366,6 +370,25 @@ def unger_signals(kl, cfg):
     return sigs
 
 
+def futures_klines(sym, interval, limit=300):
+    """실제로 거래하는 선물 가격으로 신호를 계산 (현물 가격과 어긋나는 문제 방지)."""
+    kl = ba.fapi_get("/fapi/v1/klines", {"symbol": sym, "interval": interval, "limit": min(limit, 1500)})
+    if kl and int(kl[-1][6]) > int(time.time() * 1000):   # 아직 마감 안 된 봉 제거
+        kl = kl[:-1]
+    return kl
+
+
+def futures_universe(cfg, filters):
+    """선물 거래대금 기준으로 거래할 종목 목록 (1000PEPE 같은 선물 전용 이름도 포함)."""
+    vol = {t["symbol"]: float(t["quoteVolume"]) for t in ba.fapi_get("/fapi/v1/ticker/24hr")}
+    excl = set(cfg.get("exclude_symbols", []))
+    syms = [s for s in filters if s.endswith(cfg["quote_asset"]) and s not in excl
+            and vol.get(s, 0) >= cfg["min_quote_volume_24h"]
+            and s[:-len(cfg["quote_asset"])] not in ba.STABLES]
+    syms.sort(key=lambda s: -vol.get(s, 0))
+    return syms, {}
+
+
 def mid_band_now(kl, cfg):
     c = [float(x[4]) for x in kl]
     return c[-1], bands(c, cfg["bb_len"], cfg["bb_k"])[1][-1]
@@ -477,7 +500,17 @@ class Trader:
                 return
             self.fx.prepare(sym, lev)
         o_side, c_side = ("BUY", "SELL") if d == 1 else ("SELL", "BUY")
-        res = self.fx.market(sym, o_side, qty)
+        try:
+            res = self.fx.market(sym, o_side, qty)
+        except Exception as e:
+            # 응답을 못 받아도 실제로는 체결됐을 수 있음 → 확인해서 손절 없는 포지션이면 바로 청산
+            time.sleep(2)
+            p = self.fx.positions().get(sym)
+            if p:
+                self.fx.market(sym, c_side, dec_floor(abs(p["amt"]), f["step"]), reduce=True)
+                self.say(f"⚠️ {sym} 주문 응답 오류 → 체결된 포지션을 바로 청산했어요 (손절 없는 포지션 방지)\n{e}")
+                return
+            raise
         entry = float(res.get("avgPrice") or 0) or p
         filled = res.get("executedQty") or qty
         dist = entry * stop_pct
@@ -530,6 +563,22 @@ class Trader:
                  + (f"\n1차 익절 {tp1} (손익비 1:{c['squeeze_tp1_r']:g}, 절반)\n나머지: 1시간봉이 중심선 반대로 마감하면 정리"
                     if kind == "squeeze" else f"\n1차 익절 {tp1} (중심선, 절반)\n2차 익절 {tp2} (반대쪽 밴드)"))
 
+    # ── 코인별 성적: 연속 손실 코인 차단 ──
+    def record_result(self, sym, pnl):
+        rec = self.st.setdefault("coin_stats", {}).setdefault(sym, {"trades": 0, "pnl": 0.0, "streak": 0})
+        rec["trades"] += 1
+        rec["pnl"] = round(rec["pnl"] + pnl, 4)
+        rec["streak"] = rec["streak"] + 1 if pnl < 0 else 0
+        if rec["streak"] >= self.cfg["loss_streak_block"]:
+            rec["blocked_until"] = time.time() + self.cfg["loss_block_days"] * 86400
+            rec["streak"] = 0
+            self.say(f"🚫 {sym} {self.cfg['loss_streak_block']}번 연속 손실 → {self.cfg['loss_block_days']}일 동안 이 코인은 진입 안 해요\n"
+                     f"이 코인 누적 손익 {rec['pnl']:+,.2f} USDT ({rec['trades']}회)")
+
+    def blocked(self):
+        now = time.time()
+        return {s for s, r in self.st.get("coin_stats", {}).items() if r.get("blocked_until", 0) > now}
+
     # ── 보유 포지션 관리 ──
     def manage(self, pos):
         for sym, info in list(self.st["open"].items()):
@@ -539,6 +588,8 @@ class Trader:
                 pnl = self.fx.realized(sym, info["since"])
                 emoji = "✅" if (pnl or 0) > 0 else "❌"
                 self.say(f"{emoji} {sym} 포지션 종료" + (f"\n손익 {pnl:+,.2f} USDT (수수료 포함)" if pnl is not None else ""))
+                if pnl is not None:
+                    self.record_result(sym, pnl)
                 del self.st["open"][sym]
                 self.st.setdefault("recent", {})[sym] = time.time()
                 continue
@@ -559,7 +610,8 @@ class Trader:
             if (self.cfg["move_stop_to_breakeven"] and not info["be_done"]
                     and abs(p["amt"]) < info["qty"] * 0.95):
                 c_side = "SELL" if info["side"] == "buy" else "BUY"
-                be = dec_round(info["entry"], info["tick"])
+                d = 1 if info["side"] == "buy" else -1
+                be = dec_round(info["entry"] * (1 + d * self.cfg["breakeven_buffer_pct"] / 100), info["tick"])
                 try:
                     new = self.fx.algo(sym, c_side, "STOP_MARKET", be, close=True)
                     if info.get("sl_algo"):
@@ -584,7 +636,7 @@ class Trader:
             if not p or info.get("kind") != "squeeze" or not info.get("be_done") or info.get("time_exit"):
                 continue
             try:
-                close, mid = mid_band_now(ba.get_closed_klines(sym, self.cfg["interval"], 60), self.cfg)
+                close, mid = mid_band_now(futures_klines(sym, self.cfg["interval"], 60), self.cfg)
                 if (info["side"] == "buy" and close < mid) or (info["side"] == "sell" and close > mid):
                     self.fx.cancel_all_algo(sym)
                     self.fx.market(sym, "SELL" if p["amt"] > 0 else "BUY",
@@ -617,6 +669,12 @@ class Trader:
             lines.append(f"{'롱' if p['amt'] > 0 else '숏'} {s}  진입 {p['entry']:g} → {p['mark']:g}  {p['upnl']:+,.2f}")
         if not pos:
             lines.append("보유 포지션 없음")
+        bl = self.blocked()
+        if bl:
+            lines.append("🚫 차단 중인 코인: " + ", ".join(sorted(bl)))
+        stats = sorted(self.st.get("coin_stats", {}).items(), key=lambda x: x[1]["pnl"])[:5]
+        if stats and stats[0][1]["pnl"] < 0:
+            lines.append("손실 큰 코인: " + ", ".join(f"{s} {r['pnl']:+,.1f}" for s, r in stats if r["pnl"] < 0))
         return "\n".join(lines)
 
     # ── 텔레그램 명령 ──
@@ -674,10 +732,11 @@ class Trader:
         cool = self.cfg["reentry_cooldown_min"] * 60
         for s_ in [k for k, t in recent.items() if time.time() - t > cool]:
             del recent[s_]
-        tradable = [s for s in syms if s in self.fx.filters and s not in pos and s not in recent]
+        blocked = self.blocked()
+        tradable = [s for s in syms if s in self.fx.filters and s not in pos and s not in recent and s not in blocked]
         def scan(sym):
             try:
-                kl = ba.get_closed_klines(sym, self.cfg["interval"], 300)
+                kl = futures_klines(sym, self.cfg["interval"], 300)
                 if not kl or time.time() * 1000 - int(kl[-1][6]) > self.cfg["max_signal_age_sec"] * 1000:
                     return sym, []                       # 봉 마감 후 너무 늦었으면 진입 안 함
                 return sym, unger_signals(kl, self.cfg)
@@ -710,7 +769,7 @@ class Trader:
 
     def run(self):
         wallet, avail = self.check()
-        syms, base_of = ba.get_universe(self.cfg)
+        syms, base_of = futures_universe(self.cfg, self.fx.filters)
         self.st.setdefault("open", {})
         self.say(f"🤖 자동매매 시작\n잔고 {wallet:,.2f} USDT · {len(syms)}개 종목 · {self.cfg['interval']}봉\n"
                  f"📊 횡보장 반등 + 🚀 스퀴즈 돌파 (웅거 볼린저 전략)\n"
@@ -725,8 +784,8 @@ class Trader:
                 self.poll_commands()
                 if time.time() >= next_run:
                     if time.time() - uni_at > 6 * 3600:
-                        syms, base_of = ba.get_universe(self.cfg)
                         self.fx.load_filters()
+                        syms, base_of = futures_universe(self.cfg, self.fx.filters)
                         uni_at = time.time()
                     self.cycle(syms, base_of)
                     now = time.time()
