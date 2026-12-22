@@ -6,7 +6,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="hjt070516-create/binance-alert"
 BRANCH="${AUTO_UPDATE_BRANCH:-claude/loss-fix-3coins}"
-FILES="autotrade.py binance_alert.py"
+FILES="autotrade.py binance_alert.py trend_bot.py"
 LOG="$DIR/auto_update.log"
 
 if [ "${1:-}" = "install" ]; then
@@ -31,7 +31,7 @@ done
 [ -z "$changed" ] && exit 0
 
 # 새 코드가 문법 오류 없이 불러와지는지 먼저 확인 (실패하면 반영하지 않음)
-if ! (cd "$TMP" && python3 -c "import binance_alert, autotrade" 2>>"$LOG"); then
+if ! (cd "$TMP" && python3 -c "import binance_alert, autotrade, trend_bot" 2>>"$LOG"); then
   echo "[$(date '+%F %T')] ❌ 새 코드 검사 실패 → 반영 안 함:$changed" >> "$LOG"
   exit 0
 fi
