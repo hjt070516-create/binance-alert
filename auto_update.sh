@@ -38,7 +38,7 @@ fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 for f in $changed; do
-  cp "$DIR/$f" "$DIR/$f.bak-$STAMP"
+  if [ -f "$DIR/$f" ]; then cp "$DIR/$f" "$DIR/$f.bak-$STAMP"; fi
   install -m 644 -o "$(stat -c %U "$DIR")" "$TMP/$f" "$DIR/$f"
 done
 systemctl restart autotrade
