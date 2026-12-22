@@ -55,7 +55,10 @@ TRADE_DEFAULTS = {
     "min_quote_volume_24h": 20000000, # 하루 거래대금 2,000만 달러 이상 코인만 (손절 밀림 방지)
     "max_signal_age_sec": 180,        # 봉 마감 후 3분이 지난 신호는 무시 (늦은 진입 방지)
     "trend_filter_4h": True,          # 4시간봉 큰 추세와 반대 방향 진입 금지
-    "min_stop_pct": 0.6,              # 손절 폭 최소 0.6% (0.3%면 왕복 수수료만 손절폭의 1/3 → 계속 손실)
+    "min_stop_pct": 1.5,              # 손절 폭 최소 1.5% (좁은 손절은 수수료에 깎임 — 1년 백테스트 기준)
+    # 1년 백테스트(80코인)에서 손실이 컸던 부분 끄기
+    "enable_range": False,            # 횡보장 반등: 1년간 PF 0.63 → 끔 (켜려면 True)
+    "crypto_only": True,              # 주식·금·원유 등 선물 제외: PF 0.67 → 제외
     "reentry_cooldown_min": 180,      # 같은 종목은 청산 후 3시간 재진입 안 함
     "max_positions": 3,               # 동시에 들고 있을 최대 포지션(코인) 수
     "reserve_pct": 10.0,              # 총 자금의 10%는 항상 남겨둠 (증거금은 최대 90%까지)
@@ -179,6 +182,7 @@ class Futures:
                 "max_qty": float(lot.get("maxQty", 1e18)),
                 "tick": f["PRICE_FILTER"]["tickSize"],
                 "min_notional": float((f.get("MIN_NOTIONAL") or {}).get("notional", 5)),
+                "utype": s.get("underlyingType", "COIN"), "base": s.get("baseAsset", ""),
             }
         self.filters = out
         return out
@@ -360,7 +364,7 @@ def unger_signals(kl, cfg):
                                                  f"스토캐스틱 {K[i]:.0f} (50 아래)", f"거래량 평균의 {vx:.1f}배"]})
 
     # ── 횡보장 반등 (추세장에서는 역추세 매매 안 함) ──
-    if is_range and not sigs:
+    if is_range and not sigs and cfg.get("enable_range", True):
         was_below = any(c[j] < lo[j] for j in range(i - 3, i))
         was_above = any(c[j] > up[j] for j in range(i - 3, i))
         cross_up = K[i] > D[i] and K[i - 1] <= D[i - 1]
@@ -391,10 +395,18 @@ def futures_klines(sym, interval, limit=300):
     return kl
 
 
+TRADFI_BASES = set("SOXL XAU SNDK NVDA SKHYNIX SOXS SPCX XAG MU KORU CL SKHY QQQ BZ SNXX INTC GOOGL MSTR TQQQ AMD SPY "
+                   "EWY NBIS CRCL SAMSUNG DRAM MUU TSLA MRVL AAPL PAXG LITE SQQQ CRWV NATGAS ANTHROPIC "
+                   "META AMZN MSFT COIN HOOD PLTR NFLX".split())
+
+
 def futures_universe(cfg, filters):
     """선물 거래대금 기준으로 거래할 종목 목록 (1000PEPE 같은 선물 전용 이름도 포함)."""
     vol = {t["symbol"]: float(t["quoteVolume"]) for t in ba.fapi_get("/fapi/v1/ticker/24hr")}
     excl = set(cfg.get("exclude_symbols", []))
+    if cfg.get("crypto_only"):
+        excl |= {s for s, f in filters.items()
+                 if f.get("utype", "COIN") != "COIN" or f.get("base") in TRADFI_BASES}
     syms = [s for s in filters if s.endswith(cfg["quote_asset"]) and s not in excl
             and vol.get(s, 0) >= cfg["min_quote_volume_24h"]
             and s[:-len(cfg["quote_asset"])] not in ba.STABLES]
@@ -890,7 +902,8 @@ class Trader:
         syms, base_of = futures_universe(self.cfg, self.fx.filters)
         self.st.setdefault("open", {})
         self.say(f"🤖 자동매매 시작\n잔고 {wallet:,.2f} USDT · {len(syms)}개 종목 · {self.cfg['interval']}봉\n"
-                 f"📊 횡보장 반등 + 🚀 스퀴즈 돌파 (웅거 볼린저 전략)\n"
+                 + ("📊 횡보장 반등 + 🚀 스퀴즈 돌파" if self.cfg.get("enable_range", True) else "🚀 스퀴즈 돌파만")
+                 + (" · 코인만 (주식·원자재 제외)" if self.cfg.get("crypto_only") else "") + "\n"
                  f"손절 시 위험: 보통 {self.cfg['risk_per_trade_pct']:g}% / 🔥강한 {self.cfg['strong_risk_per_trade_pct']:g}%\n"
                  f"최대 {self.cfg['max_positions']}포지션 · 증거금 최대 {100 - self.cfg['reserve_pct']:g}% · "
                  f"하루 한도 -{self.cfg['daily_loss_limit_pct']}%\n명령어: /상태 /정지 /재개 /전체청산")
